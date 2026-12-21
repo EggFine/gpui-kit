@@ -538,6 +538,7 @@ Button::new("settings")
 | `Enter` / `Space` | Activate menu item                |
 | `Escape`          | Close menu                        |
 | `Tab`             | Close menu and focus next element |
+| A letter or digit | Go to the next item that starts with it |
 
 ## Best Practices
 

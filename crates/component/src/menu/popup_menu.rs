@@ -14,7 +14,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, WeakEntity, Window, anchored, canvas, deferred, div,
     prelude::FluentBuilder, px, rems,
 };
-use gpui::{ClickEvent, MouseDownEvent, OwnedMenuItem, Point, Subscription};
+use gpui::{ClickEvent, KeyDownEvent, MouseDownEvent, OwnedMenuItem, Point, Subscription};
 use gpui_base::{LayoutDirection, LogicalStyledExt as _, TestSupportExt as _};
 
 use std::collections::HashSet;
@@ -1313,6 +1313,47 @@ impl PopupMenu {
         self.dismiss(&Cancel, window, cx);
     }
 
+    /// Typing a character selects the next item whose label starts with it,
+    /// passing over items that cannot be chosen and wrapping at the end, as
+    /// native menus do. Typing it again moves on to the next such item.
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // An input in an element item keeps its own typing.
+        if !self.focus_handle.is_focused(window) {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+            return;
+        }
+        let mut chars = keystroke.key_char.as_deref().unwrap_or_default().chars();
+        let (Some(typed), None) = (chars.next(), chars.next()) else {
+            return;
+        };
+        // Space and Enter activate; they are not a character to find.
+        if typed.is_whitespace() || typed.is_control() {
+            return;
+        }
+
+        let len = self.menu_items.len();
+        let start = self.selected_index.map_or(0, |ix| ix + 1);
+        let found = (0..len).map(|step| (start + step) % len).find(|ix| {
+            let item = &self.menu_items[*ix];
+            item.is_clickable()
+                && item.a11y_label().is_some_and(|label| {
+                    label
+                        .trim_start()
+                        .chars()
+                        .next()
+                        .is_some_and(|first| first.to_lowercase().eq(typed.to_lowercase()))
+                })
+        });
+        if let Some(ix) = found {
+            cx.stop_propagation();
+            self.set_selected_index(ix, cx);
+        }
+    }
+
     fn on_mouse_down_out(
         &mut self,
         e: &MouseDownEvent,
@@ -1819,6 +1860,7 @@ impl Render for PopupMenu {
             .on_action(cx.listener(Self::confirm))
             .on_action(cx.listener(Self::dismiss))
             .on_mouse_down_out(cx.listener(Self::on_mouse_down_out))
+            .on_key_down(cx.listener(Self::on_key_down))
             .popover_style(cx)
             .text_color(cx.theme().popover_foreground)
             .relative()
@@ -2008,6 +2050,52 @@ mod tests {
                 .a11y_label(),
             Some("Custom".into())
         );
+    }
+
+    #[gpui::test]
+    fn typing_a_character_selects_the_next_item_that_starts_with_it(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::init);
+        let (menu, cx) = cx.add_window_view(|window, cx| {
+            let menu = PopupMenu::new(cx)
+                .label("Fruit")
+                .menu("Apple", Box::new(CheckItem))
+                .menu("banana", Box::new(CheckItem))
+                .separator()
+                .menu("Blueberry", Box::new(CheckItem))
+                .item(PopupMenuItem::new("Cherry").disabled(true))
+                .menu("Date", Box::new(CheckItem));
+            menu.focus_handle.focus(window, cx);
+            menu
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let selected = |cx: &mut gpui::VisualTestContext| {
+            cx.read(|cx| {
+                let menu = menu.read(cx);
+                menu.selected_index
+                    .and_then(|ix| menu.menu_items[ix].a11y_label())
+            })
+        };
+
+        cx.simulate_keystrokes("b");
+        assert_eq!(selected(cx), Some("banana".into()), "case is ignored");
+        cx.simulate_keystrokes("b");
+        assert_eq!(selected(cx), Some("Blueberry".into()));
+        cx.simulate_keystrokes("shift-b");
+        assert_eq!(selected(cx), Some("banana".into()), "it wraps around");
+        cx.simulate_keystrokes("c");
+        assert_eq!(
+            selected(cx),
+            Some("banana".into()),
+            "a disabled item is passed over"
+        );
+        cx.simulate_keystrokes("f");
+        assert_eq!(
+            selected(cx),
+            Some("banana".into()),
+            "a label row is not an item"
+        );
+        cx.simulate_keystrokes("d");
+        assert_eq!(selected(cx), Some("Date".into()));
     }
 
     #[gpui::test]
