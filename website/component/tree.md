@@ -381,7 +381,7 @@ The Tree component supports comprehensive keyboard navigation:
 | `↑`     | Select previous item                      |
 | `↓`     | Select next item                          |
 | `←`     | Collapse current folder or move to parent |
-| `→`     | Expand current folder                     |
+| `→`     | Expand current folder or move to its first child |
 | `Shift` + `↑/↓` | Extend the selection (with `multiple(true)`) |
 | `⌘A` / `Ctrl+A` | Select every entry, including those in collapsed folders (with `multiple(true)`) |
 | `Enter` | Toggle expand/collapse for folders        |

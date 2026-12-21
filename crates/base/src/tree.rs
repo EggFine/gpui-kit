@@ -638,15 +638,48 @@ impl TreeState {
         self.set_selected_expanded(expand, cx);
     }
 
+    /// Expands (or collapses) the selected folder. One already that way, or
+    /// a leaf, moves the selection instead, as a tree view does: expanding
+    /// goes to the first child, collapsing to the parent.
     fn set_selected_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
-        if let Some(ix) = self.selected_ix
-            && self
-                .entries
-                .get(ix)
-                .is_some_and(|entry| entry.is_folder() && entry.is_expanded() != expanded)
-        {
+        let Some((ix, entry)) = self
+            .selected_ix
+            .and_then(|ix| Some((ix, self.entries.get(ix)?)))
+        else {
+            return;
+        };
+        if entry.is_folder() && entry.is_expanded() != expanded {
             self.toggle_expand(ix, cx);
             cx.notify();
+            return;
+        }
+
+        // As the sidebar menu does: the first child that can be selected, or
+        // the closest such ancestor.
+        let depth = entry.depth();
+        let target = if expanded {
+            (entry.is_folder() && entry.is_expanded())
+                .then(|| {
+                    self.entries[ix + 1..]
+                        .iter()
+                        .take_while(|child| child.depth() > depth)
+                        .position(|child| child.depth() == depth + 1 && !child.is_disabled())
+                        .map(|offset| ix + 1 + offset)
+                })
+                .flatten()
+        } else {
+            let mut ancestor_depth = depth;
+            (0..ix).rev().find(|ix| {
+                let entry = &self.entries[*ix];
+                if entry.depth() >= ancestor_depth {
+                    return false;
+                }
+                ancestor_depth = entry.depth();
+                !entry.is_disabled()
+            })
+        };
+        if let Some(target) = target {
+            self.select_entry(target, expanded, cx);
         }
     }
 
@@ -739,27 +772,33 @@ impl TreeState {
         };
         for _ in 0..len {
             if !self.entries[ix].is_disabled() {
-                if self.is_multiple() {
-                    let changed = self.selection.select_only(ix, &TreeRows(&self.entries));
-                    if changed {
-                        self.selection_events
-                            .update(cx, SelectionEvents::emit_change);
-                    }
-                }
-                self.selected_ix = Some(ix);
-                self.scroll_handle.scroll_to_item(
-                    ix,
-                    if forward {
-                        gpui::ScrollStrategy::Bottom
-                    } else {
-                        gpui::ScrollStrategy::Top
-                    },
-                );
-                cx.notify();
+                self.select_entry(ix, forward, cx);
                 return;
             }
             ix = (ix + step) % len;
         }
+    }
+
+    /// Selects only the entry at `ix` from the keyboard and scrolls it into
+    /// view at the edge it was reached from.
+    fn select_entry(&mut self, ix: usize, forward: bool, cx: &mut Context<Self>) {
+        if self.is_multiple() {
+            let changed = self.selection.select_only(ix, &TreeRows(&self.entries));
+            if changed {
+                self.selection_events
+                    .update(cx, SelectionEvents::emit_change);
+            }
+        }
+        self.selected_ix = Some(ix);
+        self.scroll_handle.scroll_to_item(
+            ix,
+            if forward {
+                gpui::ScrollStrategy::Bottom
+            } else {
+                gpui::ScrollStrategy::Top
+            },
+        );
+        cx.notify();
     }
 
     fn on_entry_click(&mut self, ix: usize, modifiers: Modifiers, cx: &mut Context<Self>) {
@@ -1106,7 +1145,7 @@ mod tests {
                         _ => s.on_action_right(&SelectRight, window, cx),
                     })
                 });
-                state.read_with(cx, |s, _| s.entries.len() > 1)
+                state.read_with(cx, |s, _| (s.entries.len() > 1, s.selected_index()))
             };
             cx.update(|_, cx| {
                 direction.set_global(cx);
@@ -1118,16 +1157,41 @@ mod tests {
                     s.set_selected_index(Some(0), cx);
                 });
             });
-            assert!(
-                !press(collapse, cx),
+            assert_eq!(
+                press(collapse, cx),
+                (false, Some(0)),
                 "{direction:?}: {collapse} keeps it collapsed"
             );
-            assert!(press(expand, cx), "{direction:?}: {expand} expands");
-            assert!(
+            assert_eq!(
                 press(expand, cx),
-                "{direction:?}: {expand} keeps it expanded"
+                (true, Some(0)),
+                "{direction:?}: {expand} expands"
             );
-            assert!(!press(collapse, cx), "{direction:?}: {collapse} collapses");
+            assert_eq!(
+                press(expand, cx),
+                (true, Some(1)),
+                "{direction:?}: {expand} on the open folder goes to its first child"
+            );
+            assert_eq!(
+                press(expand, cx),
+                (true, Some(1)),
+                "{direction:?}: {expand} on a leaf stays"
+            );
+            assert_eq!(
+                press(collapse, cx),
+                (true, Some(0)),
+                "{direction:?}: {collapse} on the child goes to its parent"
+            );
+            assert_eq!(
+                press(collapse, cx),
+                (false, Some(0)),
+                "{direction:?}: {collapse} collapses"
+            );
+            assert_eq!(
+                press(collapse, cx),
+                (false, Some(0)),
+                "{direction:?}: {collapse} on a root stays"
+            );
         }
     }
 
@@ -1201,6 +1265,67 @@ mod tests {
         assert_eq!(press("down", cx), Some(0), "Down wraps");
         assert_eq!(press("up", cx), Some(2), "Up wraps");
         assert_eq!(press("up", cx), Some(0), "Up skips the disabled entry");
+    }
+
+    /// Left walks up to the parent of a leaf or a closed folder, and Right
+    /// into the first child of an open one, as in a tree view.
+    #[gpui::test]
+    fn left_and_right_walk_between_parents_and_children(cx: &mut gpui::TestAppContext) {
+        let (state, cx) = cx.add_window_view(|_, cx| TreeState::new(cx));
+        cx.update(|_, cx| {
+            state.update(cx, |state, cx| {
+                state.set_items(
+                    vec![
+                        TreeItem::new("a", "a").expanded(true).child(
+                            TreeItem::new("a/b", "b")
+                                .expanded(true)
+                                .child(TreeItem::new("a/b/c", "c")),
+                        ),
+                        TreeItem::new("d", "d").expanded(true).children([
+                            TreeItem::new("d/e", "e").disabled(true),
+                            TreeItem::new("d/f", "f"),
+                        ]),
+                    ],
+                    cx,
+                );
+                state.set_selected_index(Some(2), cx);
+            });
+        });
+        let press = |key: &str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                state.update(cx, |state, cx| match key {
+                    "left" => state.on_action_left(&SelectLeft, window, cx),
+                    _ => state.on_action_right(&SelectRight, window, cx),
+                })
+            });
+            state.read_with(cx, |state, _| {
+                state.selected_item().map(|item| item.id.to_string())
+            })
+        };
+
+        assert_eq!(press("left", cx).as_deref(), Some("a/b"), "a leaf goes up");
+        assert_eq!(
+            press("left", cx).as_deref(),
+            Some("a/b"),
+            "an open folder closes"
+        );
+        assert_eq!(
+            press("left", cx).as_deref(),
+            Some("a"),
+            "a closed one goes up"
+        );
+        assert_eq!(
+            press("right", cx).as_deref(),
+            Some("a/b"),
+            "into the first child"
+        );
+
+        cx.update(|_, cx| state.update(cx, |state, cx| state.set_selected_index(Some(2), cx)));
+        assert_eq!(
+            press("right", cx).as_deref(),
+            Some("d/f"),
+            "a disabled first child is passed over"
+        );
     }
 
     /// A disabled entry is inert for the keyboard as it is for the pointer:
