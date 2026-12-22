@@ -392,6 +392,7 @@ let state = cx.new(|cx| {
 | --- | --- |
 | Shift 点击，`Shift` + `↑/↓/←/→/Home/End/PageUp/PageDown` | 选中从锚点到当前单元格的范围；锚点是最近一次不带 Shift 选中的单元格 |
 | ⌘A / Ctrl+A | 已选中单元格时，选中所有单元格 |
+| ⌘C / Ctrl+C | 复制选中的单元格 |
 | 点击，或按方向键 | 回到只选中一个单元格 |
 | `Escape` | 清除选择 |
 
@@ -402,6 +403,8 @@ if let Some((rows, cols)) = state.read(cx).selected_cells() {
     println!("{} 行 × {} 列", rows.len(), cols.len());
 }
 ```
+
+实现 `cell_text` 之后即可复制。单元格以制表符分隔的文本写入剪贴板，可以直接粘贴到 Excel 和 Google 表格的单元格里；内容带有制表符或换行的单元格会加上引号。菜单项可以向聚焦的表格派发 `gpui_kit::component::input::Copy`。选中的是整行，或单元格没有文本时，由应用自己处理复制。
 
 ### 读取和写入选中状态
 

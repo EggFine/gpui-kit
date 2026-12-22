@@ -763,6 +763,7 @@ let state = cx.new(|cx| {
 | --- | --- |
 | Shift-click, `Shift` + `↑/↓/←/→/Home/End/PageUp/PageDown` | Selects the cells from the anchor, the cell last selected without Shift |
 | ⌘A / Ctrl+A | Selects every cell while a cell is selected |
+| ⌘C / Ctrl+C | Copies the selected cells |
 | Click, or an arrow key | Selects one cell again |
 | `Escape` | Clears the selection |
 
@@ -776,6 +777,12 @@ if let Some((rows, cols)) = state.read(cx).selected_cells() {
     println!("{} × {} cells", rows.len(), cols.len());
 }
 ```
+
+Implement `cell_text` for copying. The cells arrive on the clipboard as
+tab-separated text, which pastes into the cells of Excel and Google Sheets, and
+a cell with a tab or a line break in it is quoted. For a menu item, dispatch
+`gpui_kit::component::input::Copy` to the focused table. Selected rows are left
+to the application, as are cells without text.
 
 #### Programmatic Cell Selection
 
