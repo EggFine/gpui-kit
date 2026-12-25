@@ -190,7 +190,8 @@ impl ValueExtent {
 /// A pinned `domain` maps its ends onto that range; otherwise the scale fits
 /// `values` from zero. Non-finite values have no place on the axis and are left
 /// out, so one NaN does not flatten every point; nothing finite is a flat zero
-/// axis.
+/// axis. Values that are all zero get an axis up to one, so they have a place
+/// on it: the baseline.
 pub(crate) fn point_value_scale<Y>(
     values: impl IntoIterator<Item = Y>,
     domain: Option<(Y, Y)>,
@@ -200,14 +201,18 @@ pub(crate) fn point_value_scale<Y>(
 where
     Y: PlotValue,
 {
+    let pinned = domain.is_some();
     let mut domain: Vec<Y> = match domain {
         Some((min, max)) => vec![min, max],
-        None => values.into_iter().chain(Some(Y::zero())).collect(),
+        None => values.into_iter().collect(),
     };
     // A NaN or infinite value has no position on the axis, and a NaN first in
     // the domain wins the scale's min/max, flattening every point on it.
     domain.retain(|v| v.to_f64().is_some_and(f64::is_finite));
-    if domain.is_empty() {
+    if !pinned && !domain.is_empty() && domain.iter().all(|v| v.is_zero()) {
+        domain.push(Y::one());
+    }
+    if !pinned || domain.is_empty() {
         domain.push(Y::zero());
     }
     let (lo, hi) = domain
@@ -885,6 +890,25 @@ mod tests {
         let (scale, extent) = point_value_scale([f64::NAN], None, 100., (0., 0.));
         assert_eq!(scale.tick(&0.), None);
         assert_eq!(extent.value_at(0.), 0.);
+    }
+
+    /// A series that is zero everywhere is a line along the bottom of the
+    /// plot, not an empty chart.
+    #[test]
+    fn a_series_of_zeros_lies_on_the_baseline() {
+        use super::point_value_scale;
+        use crate::plot::scale::Scale;
+
+        let (scale, extent) = point_value_scale([0f64, 0.], None, 100., (10., 5.));
+        assert_eq!(scale.tick(&0.), Some(95.));
+        assert_eq!(extent.position_of(0.), Some(95.));
+
+        let (scale, _) = point_value_scale([f32::NAN, 0.], None, 100., (0., 0.));
+        assert_eq!(scale.tick(&0.), Some(100.));
+
+        // A pinned domain is drawn as it was asked for.
+        let (scale, _) = point_value_scale([0f64], Some((0., 0.)), 100., (0., 0.));
+        assert_eq!(scale.tick(&0.), None);
     }
 
     /// Unset, the tooltip reads the chart's own title and the raw number;
