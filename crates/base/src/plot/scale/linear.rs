@@ -37,6 +37,23 @@ impl<T: PlotValue> ScaleLinear<T> {
 }
 
 impl<T: PlotValue> Scale<T> for ScaleLinear<T> {
+    /// Maps a value to a position, extrapolating beyond the domain. A domain
+    /// with no span returns `None`.
+    ///
+    /// [`ScaleLinear::new`] skips non-finite values when finding the domain,
+    /// but `tick` can still return `Some` with a NaN or infinite coordinate.
+    /// Filter these positions before drawing a custom chart.
+    ///
+    /// ```
+    /// use gpui_base::plot::scale::{Scale, ScaleLinear};
+    ///
+    /// let scale = ScaleLinear::new([0.0, 100.0], [0.0, 500.0]);
+    /// let data = [10.0, f64::NAN, 20.0, f64::INFINITY, f64::NEG_INFINITY, 30.0];
+    /// let positions: Vec<_> = data.iter()
+    ///     .filter_map(|value| scale.tick(value).filter(|position| position.is_finite()))
+    ///     .collect();
+    /// assert_eq!(positions, [50.0, 100.0, 150.0]);
+    /// ```
     fn tick(&self, value: &T) -> Option<f32> {
         if self.domain_diff.is_zero() {
             return None;
