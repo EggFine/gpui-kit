@@ -80,7 +80,17 @@ fn before(
 }
 
 fn press(position: Point<Pixels>, cx: &mut VisualTestContext) {
-    cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::default());
+    press_times(1, position, cx);
+}
+
+fn press_times(click_count: usize, position: Point<Pixels>, cx: &mut VisualTestContext) {
+    cx.simulate_event(MouseDownEvent {
+        position,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count,
+        first_mouse: false,
+    });
 }
 
 fn drag(position: Point<Pixels>, cx: &mut VisualTestContext) {
@@ -379,4 +389,39 @@ fn a_new_width_brings_an_end_into_view_or_pushes_it_out(cx: &mut TestAppContext)
     shift_click(end, cx);
     let text = copied(cx);
     assert_eq!(text.lines().last(), Some(all[ix][..30].trim_end()));
+}
+
+/// A word or line starts right where the block above ends. By whatever fraction
+/// of a pixel the view scrolls, before a drag from a double or triple click or
+/// after it, both of its ends stay in their blocks.
+#[gpui::test]
+fn a_multi_click_drag_keeps_its_ends_at_any_scroll_position(cx: &mut TestAppContext) {
+    let all = rows(0..40);
+    let (view, cx) = setup(&all.join("\n\n"), true, SelectionFormat::Plain, cx);
+    let row = before(&all[1], 0, &view, cx).y - before(&all[0], 0, &view, cx).y;
+    for scale_factor in [2., 1., 0.5] {
+        cx.simulate_scale_factor_change(scale_factor);
+        draw(cx);
+        for step in 0..40 {
+            for (click_count, to, text) in [
+                (2, "row11 words", "words\nrow11"),
+                (2, "row9 words", "row9 words\nrow10 words"),
+                (3, "row11 words", "row10 words\nrow11 words"),
+                (3, "row9 words", "row9 words\nrow10 words"),
+            ] {
+                let case = format!("{click_count} clicks to {to}, step {step}, x{scale_factor}");
+                wheel(5000., &view, cx);
+                wheel(-8. * f32::from(row) - step as f32 * 0.37, &view, cx);
+                // On the second word of the row.
+                press_times(click_count, before("row10 words", 8, &view, cx), cx);
+                wheel(-1. - step as f32 * 0.21, &view, cx);
+                let end = before(to, 2, &view, cx);
+                drag(end, cx);
+                assert_eq!(copied(cx), text, "{case}");
+                release(end, cx);
+                wheel(-1. - step as f32 * 0.13, &view, cx);
+                assert_eq!(copied(cx), text, "{case}, scrolled after");
+            }
+        }
+    }
 }

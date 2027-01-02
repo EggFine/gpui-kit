@@ -2041,8 +2041,8 @@ impl SelectionEndpoint {
             .map(|participant| participant.entity_id())
     }
 
-    /// This endpoint moved by `delta` within its participant to a caret, its
-    /// content key to be resolved again.
+    /// This endpoint moved by `delta` within its participant, its content
+    /// key to be resolved again.
     fn moved(&self, delta: Point<Pixels>) -> Self {
         let point = self.point + delta;
         Self {
@@ -2051,16 +2051,23 @@ impl SelectionEndpoint {
             content_key_resolver: self
                 .content_key_resolver
                 .clone()
-                .map(|(resolver, _)| (resolver, in_row(point))),
+                .map(|(resolver, _)| (resolver, point)),
             ..self.clone()
         }
     }
 }
 
-/// Where to resolve the content key of a caret whose row starts at `point`:
-/// just inside the row, as its top may be where the content above ends.
-fn in_row(point: Point<Pixels>) -> Point<Pixels> {
-    gpui::point(point.x, point.y + px(1.))
+/// How far down its row a [`caret_point`] is, as a part of the row's height.
+const CARET_DEPTH: f32 = 0.25;
+
+/// The point that stands for an end of a word or line, in the upper part of the
+/// row of its `caret`. At the very top, where the content above may end,
+/// rounding could put it in that content: rows are painted at whole device
+/// pixels wherever the content has scrolled to. Much lower, it could be below
+/// the row that a text beside this one has there.
+fn caret_point(caret: Bounds<Pixels>) -> Point<Pixels> {
+    let top = caret.top() + caret.size.height * CARET_DEPTH;
+    point(caret.left(), top)
 }
 
 /// The word or line a double or triple click selected. A drag from the
@@ -2069,9 +2076,10 @@ fn in_row(point: Point<Pixels>) -> Point<Pixels> {
 #[derive(Clone)]
 struct SelectionUnit {
     click_count: usize,
+    /// The [`caret_point`]s of its two ends.
     start: SelectionEndpoint,
     end: SelectionEndpoint,
-    /// The heights of the rows the unit starts and ends on.
+    /// The heights of the rows it starts and ends on.
     row_heights: (Pixels, Pixels),
 }
 
@@ -3223,13 +3231,13 @@ impl WindowSelectionState {
                 content_key: None,
                 content_key_resolver: content_key_resolver
                     .clone()
-                    .map(|resolver| (resolver, in_row(content_point))),
+                    .map(|resolver| (resolver, content_point)),
             }
         };
         Some(SelectionUnit {
             click_count,
-            start: to_endpoint(start.origin),
-            end: to_endpoint(end.origin),
+            start: to_endpoint(caret_point(start)),
+            end: to_endpoint(caret_point(end)),
             row_heights: (start.size.height, end.size.height),
         })
     }
@@ -3270,6 +3278,10 @@ impl WindowSelectionState {
         // Both ends are in the same participant.
         let end = start + unit.end.point - unit.start.point;
         let (start_height, end_height) = unit.row_heights;
+        let (start_top, end_top) = (
+            start.y - start_height * CARET_DEPTH,
+            end.y - end_height * CARET_DEPTH,
+        );
         // In view, the key of an end is resolved again, as the content may
         // have moved since the click. Out of view it is the one from then.
         let [start_key, end_key] = self.unit_keys.get();
@@ -3281,9 +3293,10 @@ impl WindowSelectionState {
             }
             end
         };
-        let before =
-            position.y < start.y || (position.y < start.y + start_height && position.x < start.x);
-        let after = position.y >= end.y + end_height || (position.y >= end.y && position.x > end.x);
+        let before = position.y < start_top
+            || (position.y < start_top + start_height && position.x < start.x);
+        let after =
+            position.y >= end_top + end_height || (position.y >= end_top && position.x > end.x);
         if !before && !after {
             // A participant's own multi-click selection stands until the
             // pointer leaves it.
@@ -3333,7 +3346,7 @@ impl WindowSelectionState {
             SelectionEdge::Start => start,
             SelectionEdge::End => end,
         };
-        Some(endpoint.moved(caret.origin - position))
+        Some(endpoint.moved(caret_point(caret) - position))
     }
 
     #[cfg(test)]
@@ -7823,6 +7836,54 @@ mod tests {
         assert_eq!(drag_to("four five six", 6, cx), "two three\nfour five");
         release(2, cx);
         assert_eq!(painted_selection(cx), "two three\nfour five");
+    }
+
+    /// A text in tall rows with one in short rows beside it, and a label in the
+    /// middle beside a text of two rows.
+    struct UnevenRowsView;
+
+    impl Render for UnevenRowsView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let text = |ix: usize, text: &'static str, line_height: f32| {
+                div()
+                    .text_size(px(12.))
+                    .line_height(px(line_height))
+                    .child(crate::SelectableText::new(("text", ix), text).document_order(ix as u64))
+            };
+            let row = || div().flex().gap_4();
+            div()
+                .size_full()
+                .child(TextSelectionLayer)
+                .child(row().items_start().child(text(0, "title", 40.)).child(text(
+                    1,
+                    "aaa bbb ccc",
+                    16.,
+                )))
+                .child(
+                    row()
+                        .items_center()
+                        .child(text(2, "label", 20.))
+                        .child(text(3, "ddd eee\nfff ggg", 20.)),
+                )
+        }
+    }
+
+    /// A text places both ends of the selection in its own rows, also the end
+    /// that is in the text beside it.
+    #[gpui::test]
+    fn a_double_click_drag_reaches_the_word_in_uneven_rows_beside_it(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| UnevenRowsView);
+        painted_selection(cx);
+
+        for (from, to, text) in [
+            (("title", 2), ("aaa bbb ccc", 5), "title\naaa bbb"),
+            (("label", 2), ("ddd eee\nfff ggg", 9), "label\nddd eee\nfff"),
+            (("ddd eee\nfff ggg", 9), ("label", 2), "label\nddd eee\nfff"),
+        ] {
+            press_at(from.0, from.1, 2, false, cx);
+            assert_eq!(drag_to(to.0, to.1, cx), text, "from {from:?} to {to:?}");
+            release(2, cx);
+        }
     }
 
     #[gpui::test]
