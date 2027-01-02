@@ -1455,13 +1455,14 @@ impl PopupMenu {
     }
 
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
-        let handled = if self.submenu_side(cx).is_right() {
-            self._unselect_submenu(window, cx)
+        let (entered, handled) = if self.submenu_side(cx).is_right() {
+            (false, self._unselect_submenu(window, cx))
         } else {
-            self._select_submenu(window, cx)
+            let entered = self._select_submenu(window, cx);
+            (entered, entered)
         };
 
-        if self.parent_side().is_left() {
+        if !entered && self.parent_side().is_left() {
             self._focus_parent_menu(window, cx);
         }
 
@@ -1476,13 +1477,14 @@ impl PopupMenu {
     }
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
-        let handled = if self.submenu_side(cx).is_right() {
-            self._select_submenu(window, cx)
+        let (entered, handled) = if self.submenu_side(cx).is_right() {
+            let entered = self._select_submenu(window, cx);
+            (entered, entered)
         } else {
-            self._unselect_submenu(window, cx)
+            (false, self._unselect_submenu(window, cx))
         };
 
-        if self.parent_side().is_right() {
+        if !entered && self.parent_side().is_right() {
             self._focus_parent_menu(window, cx);
         }
 
@@ -2801,6 +2803,161 @@ mod tests {
         assert!(focused(&submenu, cx), "Left enters the submenu");
         cx.dispatch_action(SelectRight);
         assert!(focused(&menu, cx), "Right goes back to its parent");
+    }
+
+    #[gpui::test]
+    fn a_flipped_nested_submenu_keeps_focus_when_entered(cx: &mut gpui::TestAppContext) {
+        use gpui::{WindowBounds, WindowOptions, point, size};
+
+        struct MenuHost {
+            menu: Entity<PopupMenu>,
+            pos: Point<Pixels>,
+        }
+
+        impl Render for MenuHost {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    deferred(anchored().position(self.pos).child(self.menu.clone()))
+                        .extend_beyond_window(cx),
+                )
+            }
+        }
+
+        let focused = |menu: &Entity<PopupMenu>, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| menu.read(cx).focus_handle.is_focused(window))
+        };
+
+        let open_chain = |window_width: f32,
+                          pos_x: f32,
+                          root_min_w: f32,
+                          mid_min_w: f32,
+                          leaf_min_w: f32,
+                          first_key: fn(&mut gpui::VisualTestContext)| {
+            cx.update(crate::init);
+            let effective_width = if cfg!(feature = "gpui-fast") {
+                800.
+            } else {
+                window_width
+            };
+            let window = cx.update(|cx| {
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            Point::default(),
+                            size(px(effective_width), px(300.)),
+                        ))),
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let menu = PopupMenu::build(window, cx, move |menu, window, cx| {
+                            menu.min_w(px(root_min_w)).submenu(
+                                "Middle",
+                                window,
+                                cx,
+                                move |menu, window, cx| {
+                                    menu.min_w(px(mid_min_w))
+                                        .submenu("Leaf", window, cx, move |menu, _, _| {
+                                            menu.min_w(px(leaf_min_w))
+                                                .item(PopupMenuItem::new("Action"))
+                                        })
+                                        .item(PopupMenuItem::new("Other"))
+                                },
+                            )
+                        });
+                        cx.new(|_| MenuHost {
+                            menu,
+                            pos: point(px(pos_x), px(20.)),
+                        })
+                    },
+                )
+            });
+            let window = cx.foreground_executor().block_test(window).unwrap();
+            let root = window.read_with(cx, |host, _| host.menu.clone()).unwrap();
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            #[cfg(feature = "gpui-fast")]
+            visual.update(|window, _| {
+                window.simulate_popup_room(Some(Bounds::from_corners(
+                    point(px(0.), px(-500.)),
+                    point(px(window_width), px(800.)),
+                )))
+            });
+            visual.update(|window, cx| window.draw(cx).clear(cx));
+
+            root.update(&mut visual, |menu, cx| {
+                menu.selected_index = Some(0);
+                cx.notify();
+            });
+            for _ in 0..3 {
+                visual.update(|window, cx| window.simulate_next_frame(cx));
+            }
+            let mid = root
+                .read_with(&visual, |menu, _| menu.active_submenu())
+                .expect("middle submenu opens");
+
+            visual.update(|window, cx| {
+                let handle = root.read(cx).focus_handle.clone();
+                handle.focus(window, cx);
+            });
+            first_key(&mut visual);
+            assert!(focused(&mid, &mut visual), "entered middle submenu");
+            for _ in 0..3 {
+                visual.update(|window, cx| window.simulate_next_frame(cx));
+            }
+            let leaf = mid
+                .read_with(&visual, |menu, _| menu.active_submenu())
+                .expect("leaf submenu opens");
+
+            (root, mid, leaf, visual)
+        };
+
+        // Root -> Middle (Right) -> Leaf (Left): Left from Middle must stay in Leaf.
+        {
+            let (root, mid, leaf, mut visual) = open_chain(540., 150., 230., 130., 130., |cx| {
+                cx.dispatch_action(SelectRight)
+            });
+            assert_eq!(mid.read_with(&visual, |m, _| m.side), Side::Right);
+            assert_eq!(leaf.read_with(&visual, |m, _| m.side), Side::Left);
+
+            visual.dispatch_action(SelectLeft);
+            assert!(
+                focused(&leaf, &mut visual),
+                "Left enters the left-flipped nested submenu instead of returning to root"
+            );
+            visual.dispatch_action(SelectRight);
+            assert!(
+                focused(&mid, &mut visual),
+                "Right returns to middle submenu"
+            );
+            visual.dispatch_action(SelectDown);
+            visual.dispatch_action(SelectLeft);
+            assert!(
+                focused(&root, &mut visual),
+                "Left from a leaf item returns to root menu"
+            );
+        }
+
+        // Root -> Middle (Left) -> Leaf (Right): Right from Middle must stay in Leaf.
+        {
+            let (root, mid, leaf, mut visual) = open_chain(420., 260., 150., 200., 130., |cx| {
+                cx.dispatch_action(SelectLeft)
+            });
+            assert_eq!(mid.read_with(&visual, |m, _| m.side), Side::Left);
+            assert_eq!(leaf.read_with(&visual, |m, _| m.side), Side::Right);
+
+            visual.dispatch_action(SelectRight);
+            assert!(
+                focused(&leaf, &mut visual),
+                "Right enters the right-flipped nested submenu instead of returning to root"
+            );
+            visual.dispatch_action(SelectLeft);
+            assert!(focused(&mid, &mut visual), "Left returns to middle submenu");
+            visual.dispatch_action(SelectDown);
+            visual.dispatch_action(SelectRight);
+            assert!(
+                focused(&root, &mut visual),
+                "Right from a leaf item returns to root menu"
+            );
+        }
     }
 
     #[test]
