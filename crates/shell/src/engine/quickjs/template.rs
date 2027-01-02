@@ -54,10 +54,10 @@
 //! estimated — §20.7 carries the number.
 
 use crate::engine::quickjs::js_error;
-use rquickjs::{Coerced, Ctx, Error as JsError, Function, Persistent, Result as JsResult, Value};
+use rquickjs::{Coerced, Ctx, Function, Persistent, Result as JsResult, Value};
 use smallvec::SmallVec;
 
-use super::{CallbackEntry, ShellRuntime, WellFormed};
+use super::{CallbackEntry, ShellRuntime};
 use crate::{
     runtime::ApplicationGeneration,
     scope,
@@ -494,21 +494,14 @@ fn unused_argument(arity: usize, slots: &[Slot]) -> Option<usize> {
 /// — because the ordinary path is `.child(String(value))` in the prelude, and a
 /// number has to read the same whichever path recorded it.
 fn text_of<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> JsResult<String> {
-    if matches!(
-        super::bridge(ctx, value)?,
-        Bridged::Nil | Bridged::Background(_) | Bridged::Shadows(_)
-    ) {
-        return Err(js_error::type_error(
+    match super::bridge(ctx, value)? {
+        Bridged::Str(text) => Ok(text),
+        Bridged::Nil | Bridged::Background(_) | Bridged::Shadows(_) => Err(js_error::type_error(
             ctx,
             "this template argument fills a text child and must be a string, a number \
              or a boolean",
-        ));
-    }
-    match value.get::<Coerced<String>>() {
-        Ok(text) => Ok(text.0),
-        // Half an emoji: every other text takes the one conversion above.
-        Err(JsError::Utf8(_)) => Ok(value.get::<WellFormed>()?.0),
-        Err(error) => Err(error),
+        )),
+        _ => Ok(value.get::<Coerced<String>>()?.0),
     }
 }
 

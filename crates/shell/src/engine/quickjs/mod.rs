@@ -987,18 +987,22 @@ impl<'js> FromJs<'js> for NestedViewClass {
 struct WellFormed(String);
 
 impl WellFormed {
-    #[inline]
+    // Every text of a view comes through here, so only the failure leaves it.
+    #[inline(always)]
     fn of(string: &rquickjs::String<'_>) -> JsResult<Self> {
         match string.to_string() {
             Ok(text) => Ok(Self(text)),
-            Err(JsError::Utf8(_)) => Self::replacing(string),
-            Err(error) => Err(error),
+            Err(error) => Self::replacing(string, error),
         }
     }
 
     /// For the string the plain conversion refused, which is rare.
     #[cold]
-    fn replacing(string: &rquickjs::String<'_>) -> JsResult<Self> {
+    #[inline(never)]
+    fn replacing(string: &rquickjs::String<'_>, error: JsError) -> JsResult<Self> {
+        if !matches!(error, JsError::Utf8(_)) {
+            return Err(error);
+        }
         let globals = string.ctx().globals();
         let prototype: Object = globals.get::<_, Object>("String")?.get("prototype")?;
         let well_formed: Function = prototype.get("toWellFormed")?;
@@ -1007,6 +1011,7 @@ impl WellFormed {
 }
 
 impl<'js> FromJs<'js> for WellFormed {
+    #[inline]
     fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> JsResult<Self> {
         Self::of(&rquickjs::String::from_js(ctx, value)?)
     }
@@ -6091,9 +6096,8 @@ globalThis.__gpui = (() => {
     // `String` and `SharedString`, so `.child("hello")` is how text is written
     // there, and the style comes from the element holding it.
     const kind = typeof child;
-    if (kind === "string" || kind === "number" || kind === "boolean") {
-      return __text(String(child));
-    }
+    if (kind === "string") return __text(child);
+    if (kind === "number" || kind === "boolean") return __text(String(child));
     // A template's sentinel, reached only while a template body is running.
     // Checked after elements and strings so the ordinary description pays
     // nothing for it.
@@ -7543,8 +7547,8 @@ globalThis.__gpui = (() => {
     },
     Textarea: { new: (state) => element(__textarea_element(state.__handle)) },
     TextView: {
-      html: (id, text) => element(__text_view(String(id), String(text), "html")),
-      markdown: (id, text) => element(__text_view(String(id), String(text), "markdown")),
+      html: (id, text) => element(__text_view(String(id), String(text), true)),
+      markdown: (id, text) => element(__text_view(String(id), String(text), false)),
     },
     CalendarState: { new: () => calendarState(__calendar_state_new()) },
     SliderState: {
@@ -7785,11 +7789,11 @@ impl ShellRuntime {
             let text_view_runtime = runtime.clone();
             globals.set(
                 "__text_view",
-                Func::from(move |ctx: Ctx<'_>, id: String, WellFormed(text): WellFormed, format: String| -> JsResult<SpecId> {
-                    let format = match format.as_str() {
-                        "html" => crate::spec::TextViewFormat::Html,
-                        "markdown" => crate::spec::TextViewFormat::Markdown,
-                        _ => return Err(js_error::type_error(&ctx, "TextView format must be html or markdown")),
+                Func::from(move |ctx: Ctx<'_>, id: String, WellFormed(text): WellFormed, html: bool| -> JsResult<SpecId> {
+                    let format = if html {
+                        crate::spec::TextViewFormat::Html
+                    } else {
+                        crate::spec::TextViewFormat::Markdown
                     };
                     Ok(upgrade(&text_view_runtime, &ctx)?.push_node(Component::TextView(
                         crate::spec::TextViewSpec {
@@ -10724,7 +10728,10 @@ fn bridge(ctx: &Ctx<'_>, value: &Value<'_>) -> JsResult<Bridged> {
     } else if let Some(number) = value.as_number() {
         Bridged::Number(number)
     } else if let Some(text) = value.as_string() {
-        Bridged::Str(WellFormed::of(text)?.0)
+        match text.to_string() {
+            Ok(text) => Bridged::Str(text),
+            Err(error) => Bridged::Str(WellFormed::replacing(text, error)?.0),
+        }
     } else if let Some(background) = value
         .as_object()
         .map(|object| background_object(ctx, object))
