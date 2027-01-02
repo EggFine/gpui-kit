@@ -1868,56 +1868,361 @@ fn collect_definitions(node: &Node, definitions: &mut BTreeMap<String, LinkMark>
     }
 }
 
-/// How an HTML block leaves a `<div>` or `<center>` open for the blocks after it.
-enum HtmlBlockDiv {
-    /// Opens one it does not close, with its alignment.
-    Open(Option<TextAlign>),
-    /// Is the `</div>` or `</center>` closing one.
-    Close,
-    /// Has the `</center>` closing one after content of its own.
-    CloseAfterContent,
+#[derive(Clone, Copy, PartialEq)]
+enum OpenTag {
+    Div,
+    Center,
+    Table,
 }
 
-fn html_block_div(node: &Node) -> Option<HtmlBlockDiv> {
-    let Node::Html(html) = node else {
-        return None;
-    };
-    let value = html.value.trim();
-    let lower = value.to_ascii_lowercase();
-    if lower == "</div>" || lower == "</center>" {
-        return Some(HtmlBlockDiv::Close);
-    }
-    if lower.contains("</center>") && !lower.contains("<center") {
-        return Some(match lower.starts_with("</center>") {
-            true => HtmlBlockDiv::Close,
-            false => HtmlBlockDiv::CloseAfterContent,
-        });
-    }
-    let is_center = lower.starts_with("<center");
-    let (open, close) = match is_center {
-        true => ("<center", "</center"),
-        false => ("<div", "</div"),
-    };
-    if !lower.starts_with(open) || lower.contains(close) {
-        return None;
-    }
-    let tag_end = value.find('>')?;
-    let attrs = value[open.len()..tag_end].trim_end_matches('/');
-    if !attrs.is_empty() && !attrs.starts_with(char::is_whitespace) {
-        return None;
-    }
-    if is_center {
-        return Some(HtmlBlockDiv::Open(Some(TextAlign::Center)));
-    }
-    let align = inline_html_attr(attrs, "align").and_then(|align| {
-        match align.trim().to_ascii_lowercase().as_str() {
-            "left" => Some(TextAlign::Left),
-            "center" => Some(TextAlign::Center),
-            "right" => Some(TextAlign::Right),
-            _ => None,
+/// A `<div>` or `<center>` that is open for the blocks after it, or a table
+/// around one: a closing tag in a table closes nothing outside of it.
+struct OpenElement {
+    tag: OpenTag,
+    /// Its own alignment, or else the one around it.
+    align: Option<TextAlign>,
+    /// How many other elements it is in.
+    depth: usize,
+    /// Whether a `<div>`, and a `<center>`, is open up to the last table.
+    closes: [bool; 2],
+    /// The depth in the last open table, or 0.
+    table_depth: usize,
+}
+
+/// Each `<div>` and `<center>` that an HTML block opened and a later one
+/// closes, as in a README's `<div align="center">`, a blank line, Markdown,
+/// then `</div>`. The Markdown between them is aligned as in a browser.
+#[derive(Default)]
+struct OpenDivs {
+    open: Vec<OpenElement>,
+    depth: usize,
+    /// How many of `open` the block is in.
+    around: usize,
+    /// Whether the block holds more than such tags, and the alignment there.
+    has_content: bool,
+    align: Option<TextAlign>,
+}
+
+impl OpenDivs {
+    /// Reads the tags of a block, and returns the alignment of its content.
+    fn read_block(&mut self, node: &Node) -> Option<TextAlign> {
+        if self.open.is_empty() {
+            self.depth = 0;
         }
-    });
-    Some(HtmlBlockDiv::Open(align))
+        self.around = self.open.len();
+        self.has_content = false;
+        self.align = None;
+        if let Node::Html(html) = node {
+            self.read(&html.value);
+        } else if !self.open.is_empty() {
+            self.add_content();
+            self.read_inside(node);
+        }
+        self.align
+    }
+
+    /// Reads the tags in Markdown: right after text, one is a part of the
+    /// paragraph, and an indented one is a part of the list item before it.
+    fn read_inside(&mut self, node: &Node) {
+        let is_nested = matches!(node, Node::ListItem(_) | Node::Blockquote(_));
+        match node {
+            Node::Html(html) => self.read(&html.value),
+            Node::Paragraph(_)
+            | Node::List(_)
+            | Node::ListItem(_)
+            | Node::Blockquote(_)
+            | Node::Strong(_)
+            | Node::Emphasis(_)
+            | Node::Delete(_)
+            | Node::Link(_) => {
+                let depth = self.depth;
+                self.depth += usize::from(is_nested);
+                for child in node.children().into_iter().flatten() {
+                    self.read_inside(child);
+                }
+                if is_nested {
+                    self.leave(depth.min(self.depth));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reads the tags in `html`.
+    fn read(&mut self, html: &str) {
+        let bytes = html.as_bytes();
+        // Most blocks end every `<div>` they begin. With no other element
+        // open around them, they change nothing for the blocks after them.
+        if self.depth == 0 && closes_its_divs(bytes, !self.open.is_empty()) {
+            self.add_content();
+            return;
+        }
+        let find = |byte: u8, at: usize| {
+            let len = bytes[at..].iter().position(|b| *b == byte);
+            len.map_or(bytes.len(), |len| at + len)
+        };
+        let mut at = 0;
+        loop {
+            let text = at;
+            at = find(b'<', at);
+            if !self.has_content && !html[text..at].trim().is_empty() {
+                self.add_content();
+            }
+            if at == bytes.len() {
+                return;
+            }
+            at += 1;
+            if bytes[at..].starts_with(b"!--") {
+                self.add_content();
+                let Some(len) = html[at..].find("-->") else {
+                    return;
+                };
+                at += len + 3;
+                continue;
+            }
+            let is_close = bytes.get(at) == Some(&b'/');
+            let start = at + usize::from(is_close);
+            at = start;
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'-') {
+                at += 1;
+            }
+            let (name, attrs) = (&bytes[start..at], at);
+            // As in `<3`, a `<` before anything but a letter is text.
+            if !name.first().is_some_and(u8::is_ascii_alphabetic)
+                && !matches!(bytes.get(start), Some(b'!' | b'?'))
+            {
+                self.add_content();
+                continue;
+            }
+            at = find(b'>', at);
+            if at == bytes.len() {
+                self.add_content();
+                return;
+            }
+            let attrs = attrs..at;
+            at += 1;
+            let is_tag = |tag: &str| name.eq_ignore_ascii_case(tag.as_bytes());
+            let tag = match name.len() {
+                3 if is_tag("div") => Some(OpenTag::Div),
+                6 if is_tag("center") => Some(OpenTag::Center),
+                5 if is_tag("table") => Some(OpenTag::Table),
+                _ => None,
+            };
+            if !matches!(tag, Some(OpenTag::Div | OpenTag::Center)) {
+                self.add_content();
+            }
+            match tag {
+                Some(tag) if is_close => self.close(tag),
+                Some(OpenTag::Div) => self.open(OpenTag::Div, div_align(&html[attrs])),
+                Some(OpenTag::Center) => self.open(OpenTag::Center, Some(TextAlign::Center)),
+                Some(OpenTag::Table) => self.open(OpenTag::Table, None),
+                // One too many does not leave the table that it is in.
+                None if ends_open_divs(name) && is_close => {
+                    let least = self.open.last().map_or(0, |open| open.table_depth);
+                    self.leave(self.depth.saturating_sub(1).max(least));
+                }
+                None if ends_open_divs(name) => self.depth += 1,
+                // A tag in a script or the like is text.
+                None if !is_close && ["script", "style", "textarea"].into_iter().any(is_tag) => {
+                    while at < bytes.len()
+                        && !(bytes[at..].starts_with(b"</")
+                            && bytes[at + 2..]
+                                .get(..name.len())
+                                .is_some_and(|end| end.eq_ignore_ascii_case(name)))
+                    {
+                        at = find(b'<', at + 1);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn add_content(&mut self) {
+        if !self.has_content {
+            self.has_content = true;
+            self.align = self.open[..self.around].last().and_then(|open| open.align);
+        }
+    }
+
+    fn open(&mut self, tag: OpenTag, align: Option<TextAlign>) {
+        let is_table = tag == OpenTag::Table;
+        // A table that is not in a cell of the last one ends that one.
+        if is_table
+            && let Some(last) = self.open.last()
+            && last.tag == tag
+            && last.table_depth == self.depth
+        {
+            self.close(tag);
+        }
+        let outer = self.open.last();
+        let mut closes = outer.map_or([false; 2], |open| open.closes);
+        match tag {
+            OpenTag::Div => closes[0] = true,
+            OpenTag::Center => closes[1] = true,
+            OpenTag::Table => closes = [false; 2],
+        }
+        self.open.push(OpenElement {
+            tag,
+            align: align.or(outer.and_then(|open| open.align)),
+            depth: self.depth,
+            closes,
+            table_depth: match is_table {
+                true => self.depth + 1,
+                false => outer.map_or(0, |open| open.table_depth),
+            },
+        });
+        self.depth += usize::from(is_table);
+    }
+
+    /// Closes the last open element of that name, with all that is in it.
+    fn close(&mut self, tag: OpenTag) {
+        let can_close = self.open.last().is_some_and(|open| match tag {
+            OpenTag::Div => open.closes[0],
+            OpenTag::Center => open.closes[1],
+            OpenTag::Table => open.table_depth > 0,
+        });
+        if !can_close {
+            return;
+        }
+        if let Some(ix) = self.open.iter().rposition(|open| open.tag == tag) {
+            self.depth = self.open[ix].depth;
+            self.truncate(ix);
+        }
+    }
+
+    /// Leaves an element that is none of these, and ends those still open in it.
+    fn leave(&mut self, depth: usize) {
+        self.depth = depth;
+        let is_around = |open: &OpenElement| open.depth <= depth;
+        let len = self.open.iter().rposition(is_around).map_or(0, |ix| ix + 1);
+        self.truncate(len);
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.open.truncate(len);
+        if !self.has_content {
+            self.around = self.around.min(len);
+        }
+    }
+}
+
+/// Whether HTML closes each `<div>` and `<center>` it opens, and no other, and
+/// with `tables`, each `<table>` too. May say no for HTML with a comment.
+fn closes_its_divs(html: &[u8], tables: bool) -> bool {
+    // Compares whole runs of bytes at once, where HTML has no such tag.
+    let has = |name: [u8; 3]| {
+        let bytes = html
+            .iter()
+            .zip(html.iter().skip(1))
+            .zip(html.iter().skip(2));
+        bytes.fold(false, |has, ((a, b), c)| {
+            has | ((a | 32 == name[0]) & (b | 32 == name[1]) & (c | 32 == name[2]))
+        })
+    };
+    if !has(*b"div") && !has(*b"cen") && !(tables && has(*b"tab")) {
+        return true;
+    }
+    let starts = |rest: &[u8], name: &[u8]| {
+        rest.get(..name.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(name))
+    };
+    let mut open = [0usize; 3];
+    let mut rest = html;
+    while let [byte, after @ ..] = rest {
+        rest = after;
+        if *byte != b'<' {
+            continue;
+        }
+        let (name, is_close) = match rest {
+            [b'!', ..] => return false,
+            [b'/', name @ ..] => (name, true),
+            name => (name, false),
+        };
+        let (tag, len) = match name {
+            [b'd' | b'D', b'i' | b'I', b'v' | b'V', ..] => (OpenTag::Div, 3),
+            [b'c' | b'C', rest @ ..] if starts(rest, b"enter") => (OpenTag::Center, 6),
+            [b't' | b'T', rest @ ..] if tables && starts(rest, b"able") => (OpenTag::Table, 5),
+            _ => continue,
+        };
+        rest = &name[len..];
+        if matches!(rest, [b'-' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z', ..]) {
+            continue;
+        }
+        let open = &mut open[tag as usize];
+        if !is_close {
+            *open += 1;
+        } else if *open == 0 {
+            return false;
+        } else {
+            *open -= 1;
+        }
+    }
+    open == [0; 3]
+}
+
+/// Whether the closing tag of an element also ends a `<div>` still open in it,
+/// as that of a table cell does, and that of a `<span>` does not.
+fn ends_open_divs(name: &[u8]) -> bool {
+    let mut lower = [0; 10];
+    let Some(lower) = lower.get_mut(..name.len()) else {
+        return false;
+    };
+    lower.copy_from_slice(name);
+    lower.make_ascii_lowercase();
+    matches!(
+        &*lower,
+        b"thead"
+            | b"tbody"
+            | b"tfoot"
+            | b"tr"
+            | b"td"
+            | b"th"
+            | b"caption"
+            | b"ul"
+            | b"ol"
+            | b"li"
+            | b"dl"
+            | b"dt"
+            | b"dd"
+            | b"blockquote"
+            | b"pre"
+            | b"h1"
+            | b"h2"
+            | b"h3"
+            | b"h4"
+            | b"h5"
+            | b"h6"
+            | b"details"
+            | b"summary"
+            | b"section"
+            | b"article"
+            | b"header"
+            | b"footer"
+            | b"main"
+            | b"nav"
+            | b"aside"
+            | b"figure"
+            | b"figcaption"
+            | b"address"
+            | b"button"
+            | b"fieldset"
+    )
+}
+
+/// The `align` in the attributes of a `<div>`.
+fn div_align(attrs: &str) -> Option<TextAlign> {
+    if attrs.is_empty() {
+        return None;
+    }
+    let align = inline_html_attr(attrs.trim_end_matches('/'), "align")?.trim();
+    [
+        ("left", TextAlign::Left),
+        ("center", TextAlign::Center),
+        ("right", TextAlign::Right),
+    ]
+    .into_iter()
+    .find_map(|(name, value)| align.eq_ignore_ascii_case(name).then_some(value))
 }
 
 fn ast_to_document(source: &str, mut root: mdast::Node, cx: &mut NodeContext) -> ParsedDocument {
@@ -1937,42 +2242,27 @@ fn ast_to_document(source: &str, mut root: mdast::Node, cx: &mut NodeContext) ->
     };
 
     let has_surfaces = cx.markdown_extensions.has_block_surfaces();
-    // The `align` of each `<div>` an HTML block opened and a later one
-    // closes, as in a README's `<div align="center">`, a blank line, Markdown,
-    // then `</div>`. The Markdown between them is aligned as in a browser.
-    let mut open_divs: Vec<Option<TextAlign>> = vec![];
+    let mut open_divs = OpenDivs::default();
     let mut blocks = root
         .children
         .into_iter()
         .map(|node| {
-            let div = html_block_div(&node);
-            let align = open_divs.iter().rev().find_map(|align| *align);
+            let align = open_divs.read_block(&node);
             let block = match node {
                 Node::Blockquote(quote) if has_surfaces => blockquote_to_node(source, quote, cx),
                 node => ast_to_node(source, node, cx),
             };
-            if let Some(HtmlBlockDiv::Close | HtmlBlockDiv::CloseAfterContent) = div {
-                open_divs.pop();
-            }
-            match div {
-                Some(HtmlBlockDiv::Open(align)) => {
-                    open_divs.push(align);
-                    block
-                }
-                Some(HtmlBlockDiv::Close) => block,
-                // The content before the closing tag is still inside.
-                Some(HtmlBlockDiv::CloseAfterContent) | None => match align {
-                    Some(align) => {
-                        let span = block.span();
-                        BlockNode::Root {
-                            children: vec![block],
-                            align: Some(align),
-                            indent: false,
-                            span,
-                        }
+            match align {
+                Some(align) => {
+                    let span = block.span();
+                    BlockNode::Root {
+                        children: vec![block],
+                        align: Some(align),
+                        indent: false,
+                        span,
                     }
-                    None => block,
-                },
+                }
+                None => block,
             }
         })
         .collect::<Vec<_>>();
@@ -2362,6 +2652,143 @@ mod tests {
                 ("Outer".to_string(), Some(TextAlign::Right)),
             ]
         );
+
+        // Without a blank line in between, several tags are in one block.
+        for (source, blocks) in [
+            (
+                "<center>\n\n<div align=\"left\">\n\nIn\n\n</div>\n</center>\n\nBody",
+                vec![("In", Some(TextAlign::Left)), ("Body", None)],
+            ),
+            (
+                "<div align=\"center\">\n<div>\n\nIn\n\n</div>\n</DIV>\n\nBody",
+                vec![("In", center), ("Body", None)],
+            ),
+            (
+                "<center>\n<div align=\"left\">\n\nIn\n\n<p>Text</p>\n</div>\n\nOut\n\n</center>\n\nBody",
+                vec![
+                    ("In", Some(TextAlign::Left)),
+                    ("Text", Some(TextAlign::Left)),
+                    ("Out", center),
+                    ("Body", None),
+                ],
+            ),
+            (
+                "<div align=\"center\">\n\nIn\n\n</div>\n<p>Between</p>\n<div align=\"right\">\n\nNext\n\n</div>\n\nBody",
+                vec![
+                    ("In", center),
+                    ("Between", None),
+                    ("Next", Some(TextAlign::Right)),
+                    ("Body", None),
+                ],
+            ),
+            (
+                "<h1>Title</h1>\n<div align=\"center\">\n\nIn</div>\n\nBody",
+                vec![("Title", None), ("In", center), ("Body", None)],
+            ),
+            (
+                "<center>\n\n<table><tr><td>\n<div>\n\nIn\n\n</div>\n</td></tr></table>\n\nOut\n\n</center>\n\nBody",
+                vec![("In", center), ("Out", center), ("Body", None)],
+            ),
+            (
+                "<center>\n\n<a href=\"x\"><div>\nIn\n</div></a>\n\nOut\n\n</center>\n\nBody",
+                vec![("In", center), ("Out", center), ("Body", None)],
+            ),
+            (
+                "<center>\n\n<p>One</p>\n<!-- </center> -->\n\nIn\n\n<div>Logo</div>\n</center>\n\nBody",
+                vec![
+                    ("One", center),
+                    ("In", center),
+                    ("Logo", center),
+                    ("Body", None),
+                ],
+            ),
+            // A cell or a heading ends what is still open in it.
+            (
+                "<table><tr><td><center>\n\nIn\n\n</td></tr></table>\n\nBody",
+                vec![("In", center), ("Body", None)],
+            ),
+            (
+                "<center>\n\n<table><tr><td><div>One</br>Two</div></td></tr></table>\n\nOut\n\n</center>\n\nBody",
+                vec![("One\nTwo", center), ("Out", center), ("Body", None)],
+            ),
+            // A table is not closed by what is in it, nor is what is around it.
+            (
+                "<center>\n\n<table><tr><td>Logo</center></td></tr></table>\n\nOut\n\n</center>\n\nBody",
+                vec![("Logo", center), ("Out", center), ("Body", None)],
+            ),
+            (
+                "<center>\n\n<table><tr><td>\n\nIn\n\n</center>\n</td></tr></table>\n\nOut\n\n</center>\n\nBody",
+                vec![("In", center), ("Out", center), ("Body", None)],
+            ),
+            (
+                "<div align=\"center\">\n\n<table>\n<table>\n<tr><td>A</td></tr></table>\n\n</div>\n\nBody",
+                vec![("A", center), ("Body", None)],
+            ),
+            (
+                "<center>\n\n<table><tr><td>\n\n<div align=\"left\">\n\n<table><tr><td>\n\n- In\n  </td></tr></table>\n\nOut\n\n</div>\n\n</td></tr></table>\n\n</center>\n\nBody",
+                vec![
+                    ("In", Some(TextAlign::Left)),
+                    ("Out", Some(TextAlign::Left)),
+                    ("Body", None),
+                ],
+            ),
+            (
+                "<center>\n\n<div align=\"left\">\n\n- In\n  </div>\n  <div align=\"left\">\n\nNext\n\n</div>\n\nOut\n\n</center>\n\nBody",
+                vec![
+                    ("In", Some(TextAlign::Left)),
+                    ("Next", Some(TextAlign::Left)),
+                    ("Out", center),
+                    ("Body", None),
+                ],
+            ),
+            // A tag in a script is text, and one in bold text is not.
+            (
+                "<center>\n\n<p>In</p>\n<script>\"</center>\"</script>\n\nOut\n\n<style></style></center>\n\nBody",
+                vec![("In", center), ("Out", center), ("Body", None)],
+            ),
+            (
+                "<center>\n\n**<center>In**</center>\n\nOut\n\n</center>\n\nBody",
+                vec![("In", center), ("Out", center), ("Body", None)],
+            ),
+            // One closes with the element around it, and not with another name.
+            (
+                "<center>\n<div>\n\nIn\n\n</center>\n\nBody",
+                vec![("In", center), ("Body", None)],
+            ),
+            (
+                "<center>\n\n<p>In</p>\n</div>\n\nOut\n\n</center>\n\nBody",
+                vec![("In", center), ("Out", center), ("Body", None)],
+            ),
+            // The indented tag is a part of the list item.
+            (
+                "<div align=\"center\">\n  <div>\n\n- In\n\n  </div>\n</div>\n\nBody",
+                vec![("In", center), ("Body", None)],
+            ),
+            // Not every `<` begins a tag.
+            (
+                "<div align=\"center\">Made with <3 by X</div>\n\nBody",
+                vec![("Made with <3 by X", None), ("Body", None)],
+            ),
+            // A paragraph or a link does not.
+            (
+                "<p>\n\n<center>\n\nIn\n\n</p></span>\n\nOut\n\n</center>\n\nBody",
+                vec![("In", center), ("Out", center), ("Body", None)],
+            ),
+            (
+                "<table><tr><td><center>In</td></tr></table>\n\nBody",
+                vec![("In", None), ("Body", None)],
+            ),
+            (
+                "<center>\n\n<h1><div>Title<br></h1>\n\n</center>\n\nBody",
+                vec![("Title", center), ("Body", None)],
+            ),
+        ] {
+            let blocks = blocks
+                .into_iter()
+                .map(|(text, align)| (text.to_string(), align))
+                .collect::<Vec<_>>();
+            assert_eq!(top_level_aligns(source), blocks, "{source}");
+        }
 
         // A one-block `<p align>` is aligned by the HTML parser.
         let mut cx = NodeContext::default();

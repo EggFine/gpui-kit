@@ -140,7 +140,7 @@ pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument
 }
 
 fn cleanup_html(source: &str) -> Vec<u8> {
-    let mut w = std::io::Cursor::new(vec![]);
+    let mut w = std::io::Cursor::new(Vec::with_capacity(source.len()));
     let mut r = std::io::Cursor::new(source);
     let mut minify = super::html5minify::Minifier::new(&mut w);
     minify.omit_doctype(true);
