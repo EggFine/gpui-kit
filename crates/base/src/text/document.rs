@@ -29,6 +29,8 @@ pub(crate) struct ParsedDocument {
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct NodeRenderOptions {
+    /// Tells this block apart from every other in the document; see
+    /// [`Self::child_ix`].
     pub(crate) ix: usize,
     pub(crate) in_list: bool,
     pub(crate) todo: bool,
@@ -82,6 +84,15 @@ impl NodeRenderOptions {
     pub(crate) fn is_last(mut self, is_last: bool) -> Self {
         self.is_last = is_last;
         self
+    }
+
+    /// The `ix` of the block's child at `index`, made from both so that in
+    /// practice no other block shares it. Every nested block asks for it on
+    /// every frame, so this is a cheap mix and not a strong hash.
+    pub(crate) fn child_ix(&self, index: usize) -> usize {
+        const SEED: u64 = 0x517c_c1b7_2722_0a95;
+        let mix = |hash: u64, value: usize| (hash.rotate_left(5) ^ value as u64).wrapping_mul(SEED);
+        mix(mix(SEED, self.ix), index) as usize
     }
 }
 
