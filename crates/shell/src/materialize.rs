@@ -2376,6 +2376,7 @@ fn flex_element(
     let bounds = Rc::new(Cell::new(None::<Bounds<Pixels>>));
     let bounds_writer = Rc::clone(&bounds);
     let mut stateful = stateful.on_prepaint(move |value, _, _| bounds_writer.set(Some(value)));
+    let mut on_hover = None;
     if let Some(callback) = behavior.on_mouse_move {
         let runtime = Rc::downgrade(runtime);
         let bounds = Rc::clone(&bounds);
@@ -2390,7 +2391,7 @@ fn flex_element(
     if let Some(callback) = behavior.on_hover {
         let runtime = Rc::downgrade(runtime);
         let bounds = Rc::clone(&bounds);
-        stateful = stateful.on_hover(move |hovered, window, cx| {
+        on_hover = Some(move |hovered: &bool, window: &mut Window, cx: &mut App| {
             if !should_dispatch_hover(*hovered, bounds.get(), window.mouse_position()) {
                 return;
             }
@@ -2399,7 +2400,7 @@ fn flex_element(
             }
         });
     }
-    let stateful = components::tooltip::with_tooltip(stateful, &behavior);
+    let stateful = components::tooltip::with_hover_listeners(stateful, &behavior, on_hover);
     if behavior.scrollbar {
         let mut stateful = stateful;
         stateful.style().refine(&refinement);
