@@ -145,6 +145,19 @@ pub(crate) struct SkinShared {
     /// Whether that dock was open when the drag began, so the release can
     /// tell whether the drag opened or closed it.
     resize_started_open: Cell<bool>,
+    /// By placement, the group that carries the dock's toggle button, kept
+    /// from the first group drawn in a frame for the others.
+    toggle_groups: [Cell<FrameCache<Option<NodeId>>>; 4],
+}
+
+/// What is worked out once a frame.
+#[derive(Clone, Copy)]
+enum FrameCache<T> {
+    /// No frame announced itself: a renderer that only borrows this skin's tab
+    /// groups draws its own frame. Nothing is kept then.
+    Off,
+    Empty,
+    Kept(T),
 }
 
 impl SkinShared {
@@ -170,6 +183,35 @@ impl SkinShared {
 
     pub(crate) fn resize_started_open(&self) -> &Cell<bool> {
         &self.resize_started_open
+    }
+
+    /// Forget what the last frame kept. The area draws its frame before any of
+    /// its groups. A group that is drawn again without the area finds what the
+    /// area's last frame kept, which still holds: a change of the layout or of
+    /// a panel's visibility draws the area again.
+    pub(crate) fn begin_frame(&self) {
+        for group in &self.toggle_groups {
+            group.set(FrameCache::Empty);
+        }
+    }
+
+    /// The group that carries the toggle button of the dock at `placement` in
+    /// this frame, which `find` works out.
+    pub(crate) fn toggle_group(
+        &self,
+        placement: DockPlacement,
+        find: impl FnOnce() -> Option<NodeId>,
+    ) -> Option<NodeId> {
+        let kept = &self.toggle_groups[placement as usize];
+        match kept.get() {
+            FrameCache::Kept(group) => group,
+            FrameCache::Empty => {
+                let group = find();
+                kept.set(FrameCache::Kept(group));
+                group
+            }
+            FrameCache::Off => find(),
+        }
     }
 
     /// Redraw the area after a setting changed. The skin is not an entity, so
@@ -232,6 +274,7 @@ impl DockSkin {
                 tab_variant: Cell::new(TabVariant::default()),
                 resizing_dock: Cell::new(None),
                 resize_started_open: Cell::new(false),
+                toggle_groups: std::array::from_fn(|_| Cell::new(FrameCache::Off)),
             }),
         })
     }

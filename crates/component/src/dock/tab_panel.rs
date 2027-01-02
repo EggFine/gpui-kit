@@ -21,8 +21,8 @@ use gpui::{
 use gpui_base::{
     LogicalStyledExt as _, cached_unless_a11y,
     dock::{
-        AnyDrag, DockPlacement, DragPanel, DropIndicator, NodeId, PaneNode, PaneRef, PanelId,
-        TabGroupContext, TabGroupRenderer,
+        AnyDrag, DockArea, DockPlacement, DragPanel, DropIndicator, NodeId, PaneNode, PaneRef,
+        PanelId, TabGroupContext, TabGroupRenderer,
     },
     spring,
 };
@@ -244,6 +244,25 @@ fn right_top_group(node: &PaneNode, is_shown: &dyn Fn(&[PanelId]) -> bool) -> Op
     }
 }
 
+/// The group whose tab bar carries a dock's collapse affordance.
+fn toggle_group(area: &DockArea, placement: DockPlacement, cx: &App) -> Option<NodeId> {
+    // A group whose panels are all hidden draws no tab bar, so it cannot carry
+    // the button. With nothing shown at all it is still the first group's.
+    let is_shown = |panels: &[PanelId]| {
+        panels
+            .iter()
+            .any(|id| area.panel(*id).is_some_and(|panel| panel.visible(cx)))
+    };
+    let (container, find): (_, fn(&PaneNode, &dyn Fn(&[PanelId]) -> bool) -> _) = match placement {
+        DockPlacement::Left => (DockPlacement::Center, left_top_group),
+        DockPlacement::Right => (DockPlacement::Center, right_top_group),
+        DockPlacement::Bottom => (DockPlacement::Bottom, left_top_group),
+        DockPlacement::Center => return None,
+    };
+    let root = area.layout(container)?.root();
+    find(root, &is_shown).or_else(|| find(root, &|_| true))
+}
+
 /// One tab group's appearance.
 ///
 /// Built per group — `DockAreaRenderer::tab_group_renderer` is called once per
@@ -326,27 +345,9 @@ impl TabGroupSkin {
             return None;
         }
 
-        // A group whose panels are all hidden is not drawn, so it cannot carry
-        // the button. With nothing shown at all the first group still does.
-        let is_shown = |panels: &[PanelId]| {
-            panels
-                .iter()
-                .any(|id| area.panel(*id).is_some_and(|panel| panel.visible(cx)))
-        };
-        let left_top = |container| {
-            let root = area.layout(container)?.root();
-            left_top_group(root, &is_shown).or_else(|| left_top_group(root, &|_| true))
-        };
-        let right_top = |container| {
-            let root = area.layout(container)?.root();
-            right_top_group(root, &is_shown).or_else(|| right_top_group(root, &|_| true))
-        };
-        let designated = match placement {
-            DockPlacement::Left => left_top(DockPlacement::Center),
-            DockPlacement::Right => right_top(DockPlacement::Center),
-            DockPlacement::Bottom => left_top(DockPlacement::Bottom),
-            DockPlacement::Center => None,
-        };
+        let designated = self
+            .shared
+            .toggle_group(placement, || toggle_group(area, placement, cx));
         if designated != Some(group.node()) {
             return None;
         }

@@ -51,6 +51,7 @@ impl DockAreaRenderer for DockSkin {
     // these return -- so a skin that has no appearance to add returns a bare
     // frame and still gets a dock area the right shape.
     fn frame(&self, _: &mut Window, _: &mut App) -> Stateful<Div> {
+        self.shared().begin_frame();
         div().id("dock-area")
     }
 
