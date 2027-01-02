@@ -434,12 +434,12 @@ impl RopeExt for Rope {
     }
 
     fn char_index_to_offset(&self, char_offset: usize) -> usize {
-        self.chars().take(char_offset).map(|c| c.len_utf8()).sum()
+        self.char_to_byte_idx(char_offset.min(self.len_chars()))
     }
 
     fn offset_to_char_index(&self, offset: usize) -> usize {
         let offset = self.clip_offset(offset, Bias::Right);
-        self.slice(..offset).chars().count()
+        self.byte_to_char_idx(offset)
     }
 }
 
@@ -1136,6 +1136,17 @@ mod tests {
                 "next_word_end mismatch at offset {offset}"
             );
         }
+    }
+
+    #[test]
+    fn character_offsets_clamp_and_round_up_across_chunks() {
+        let prefix = "é中".repeat(2048);
+        let rope = Rope::from(format!("{prefix}🎉!"));
+        let index = prefix.chars().count();
+        assert_eq!(rope.char_index_to_offset(index), prefix.len());
+        assert_eq!(rope.offset_to_char_index(prefix.len() + 1), index + 1);
+        assert_eq!(rope.char_index_to_offset(usize::MAX), rope.len());
+        assert_eq!(rope.offset_to_char_index(usize::MAX), index + 2);
     }
 
     #[test]
