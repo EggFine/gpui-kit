@@ -366,6 +366,10 @@ impl TableRows {
 
         // The column that each cell starts at, and the one after each row.
         let mut starts = vec![];
+        // The same columns without most of the repeats, which are left to the
+        // sort below for the columns far to the right.
+        let mut columns = vec![];
+        let mut seen = [false; MAX_COVERED_COLUMNS];
         let mut ends = Vec::with_capacity(self.rows.len());
         // How many more rows a cell above still covers, by column.
         let mut covered: Vec<usize> = vec![];
@@ -379,9 +383,15 @@ impl TableRows {
             for cell_ix in 0..row.children.len() {
                 column = next_free_column(&covered, column);
                 starts.push(column);
+                if !seen
+                    .get_mut(column)
+                    .is_some_and(|seen| std::mem::replace(seen, true))
+                {
+                    columns.push(column);
+                }
                 let span = spans.next_if(|span| (span.row, span.cell) == (row_ix, cell_ix));
-                let (columns, rows) = span.map_or((1, 1), |span| (span.columns, span.rows));
-                let end = column + columns;
+                let (width, rows) = span.map_or((1, 1), |span| (span.columns, span.rows));
+                let end = column + width;
                 let covered_end = end.min(MAX_COVERED_COLUMNS);
                 if rows > 1 && column < covered_end {
                     covered.resize(covered.len().max(covered_end), 0);
@@ -398,7 +408,6 @@ impl TableRows {
         }
 
         // A column that no cell starts at shows nothing.
-        let mut columns = starts.clone();
         columns.sort_unstable();
         columns.dedup();
         let index_of = |column: usize| columns.partition_point(|start| *start < column);
