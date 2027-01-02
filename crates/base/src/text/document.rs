@@ -4,7 +4,6 @@ use gpui::{
 
 use std::{
     collections::HashMap,
-    hash::{DefaultHasher, Hash as _, Hasher as _},
     ops::{Range, RangeInclusive},
     sync::Arc,
 };
@@ -87,12 +86,13 @@ impl NodeRenderOptions {
         self
     }
 
-    /// The `ix` of the block's child at `index`, which no child of another
-    /// block shares.
+    /// The `ix` of the block's child at `index`, made from both so that in
+    /// practice no other block shares it. Every nested block asks for it on
+    /// every frame, so this is a cheap mix and not a strong hash.
     pub(crate) fn child_ix(&self, index: usize) -> usize {
-        let mut hasher = DefaultHasher::new();
-        (self.ix, index).hash(&mut hasher);
-        hasher.finish() as usize
+        const SEED: u64 = 0x517c_c1b7_2722_0a95;
+        let mix = |hash: u64, value: usize| (hash.rotate_left(5) ^ value as u64).wrapping_mul(SEED);
+        mix(mix(SEED, self.ix), index) as usize
     }
 }
 
