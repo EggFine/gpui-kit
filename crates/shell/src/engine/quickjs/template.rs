@@ -54,7 +54,7 @@
 //! estimated — §20.7 carries the number.
 
 use crate::engine::quickjs::js_error;
-use rquickjs::{Coerced, Ctx, Function, Persistent, Result as JsResult, Value};
+use rquickjs::{Coerced, Ctx, Error as JsError, Function, Persistent, Result as JsResult, Value};
 use smallvec::SmallVec;
 
 use super::{CallbackEntry, ShellRuntime, WellFormed};
@@ -504,8 +504,12 @@ fn text_of<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> JsResult<String> {
              or a boolean",
         ));
     }
-    let text = value.get::<Coerced<rquickjs::String>>()?.0;
-    Ok(text.into_value().get::<WellFormed>()?.0)
+    match value.get::<Coerced<String>>() {
+        Ok(text) => Ok(text.0),
+        // Half an emoji: every other text takes the one conversion above.
+        Err(JsError::Utf8(_)) => Ok(value.get::<WellFormed>()?.0),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]

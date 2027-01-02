@@ -279,7 +279,7 @@ fn buffer_source<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Vec<u8>> {
 /// U+FFFD — the USVString conversion `TextEncoder` is specified to apply.
 fn usv_string<'js>(ctx: &Ctx<'js>, value: Value<'js>) -> Result<String> {
     let string = Coerced::<rquickjs::String>::from_js(ctx, value)?.0;
-    Ok(WellFormed::from_js(ctx, string.into_value())?.0)
+    Ok(WellFormed::of(&string)?.0)
 }
 
 #[cfg(test)]

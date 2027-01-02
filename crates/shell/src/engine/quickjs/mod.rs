@@ -986,19 +986,29 @@ impl<'js> FromJs<'js> for NestedViewClass {
 /// half, which the plain conversion to `String` refuses.
 struct WellFormed(String);
 
-impl<'js> FromJs<'js> for WellFormed {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> JsResult<Self> {
-        let string = rquickjs::String::from_js(ctx, value)?;
+impl WellFormed {
+    #[inline]
+    fn of(string: &rquickjs::String<'_>) -> JsResult<Self> {
         match string.to_string() {
             Ok(text) => Ok(Self(text)),
-            Err(JsError::Utf8(_)) => {
-                let prototype: Object =
-                    ctx.globals().get::<_, Object>("String")?.get("prototype")?;
-                let well_formed: Function = prototype.get("toWellFormed")?;
-                Ok(Self(well_formed.call((This(string),))?))
-            }
+            Err(JsError::Utf8(_)) => Self::replacing(string),
             Err(error) => Err(error),
         }
+    }
+
+    /// For the string the plain conversion refused, which is rare.
+    #[cold]
+    fn replacing(string: &rquickjs::String<'_>) -> JsResult<Self> {
+        let globals = string.ctx().globals();
+        let prototype: Object = globals.get::<_, Object>("String")?.get("prototype")?;
+        let well_formed: Function = prototype.get("toWellFormed")?;
+        Ok(Self(well_formed.call((This(string.clone()),))?))
+    }
+}
+
+impl<'js> FromJs<'js> for WellFormed {
+    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> JsResult<Self> {
+        Self::of(&rquickjs::String::from_js(ctx, value)?)
     }
 }
 
@@ -9886,8 +9896,8 @@ fn component_data_from_js<'js>(
         }
         return Ok(ComponentDataValue::Number(v));
     }
-    if value.is_string() {
-        let WellFormed(v) = value.get()?;
+    if let Some(v) = value.as_string() {
+        let WellFormed(v) = WellFormed::of(v)?;
         budget.string_bytes = budget.string_bytes.saturating_add(v.len());
         if budget.string_bytes > MAX_COMPONENT_DATA_STRING_BYTES {
             return Err(js_error::range_error(
@@ -10713,8 +10723,8 @@ fn bridge(ctx: &Ctx<'_>, value: &Value<'_>) -> JsResult<Bridged> {
         Bridged::Bool(flag)
     } else if let Some(number) = value.as_number() {
         Bridged::Number(number)
-    } else if value.is_string() {
-        Bridged::Str(value.get::<WellFormed>()?.0)
+    } else if let Some(text) = value.as_string() {
+        Bridged::Str(WellFormed::of(text)?.0)
     } else if let Some(background) = value
         .as_object()
         .map(|object| background_object(ctx, object))
