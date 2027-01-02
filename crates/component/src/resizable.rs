@@ -8,11 +8,13 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Axis, ElementId, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
-    Window, deferred, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, Axis, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId,
+    IntoElement, LayoutId, ParentElement as _, Pixels, Render, Style, Styled as _, Window,
+    deferred, div, fill, prelude::FluentBuilder as _, px, relative, size,
 };
 use gpui_base::{
-    ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState, Transition, transition,
+    Interpolate, ResizeHandleContext, ResizeHandleRenderer, ResizeHandleState, Transition,
+    transition,
 };
 
 pub use gpui_base::{
@@ -52,17 +54,96 @@ pub fn resize_handle_appearance() -> ResizeHandleRenderer {
     Rc::new(|handle, window, cx| Some(render_resize_handle(handle, window, cx)))
 }
 
-/// How long the indicator is at each level of engagement, and how solid.
-///
-/// Idle draws nothing. The hairline is the resting appearance of a divider, and
-/// a pill on every divider all the time would be noise in a dock that has a
-/// dozen of them.
-fn indicator(state: ResizeHandleState) -> (Pixels, f32) {
-    match state {
-        ResizeHandleState::Idle => (px(0.), 0.),
-        ResizeHandleState::Hovered => (px(20.), 0.35),
-        ResizeHandleState::Pressed => (px(28.), 0.6),
-        ResizeHandleState::Dragging => (px(44.), 0.9),
+/// The indicator at one level of engagement: how long it is, and how solid.
+#[derive(Clone, Copy, PartialEq)]
+struct Indicator {
+    length: Pixels,
+    opacity: f32,
+}
+
+impl Interpolate for Indicator {
+    fn interpolate(&self, target: &Self, progress: f32) -> Self {
+        Self {
+            length: self.length.interpolate(&target.length, progress),
+            opacity: self.opacity.interpolate(&target.opacity, progress),
+        }
+    }
+}
+
+impl Indicator {
+    /// Idle draws nothing. The hairline is the resting appearance of a divider,
+    /// and a pill on every divider all the time would be noise in a dock that
+    /// has a dozen of them.
+    fn new(state: ResizeHandleState) -> Self {
+        let (length, opacity) = match state {
+            ResizeHandleState::Idle => (px(0.), 0.),
+            ResizeHandleState::Hovered => (px(20.), 0.35),
+            ResizeHandleState::Pressed => (px(28.), 0.6),
+            ResizeHandleState::Dragging => (px(44.), 0.9),
+        };
+        Self { length, opacity }
+    }
+}
+
+/// The line of a divider at rest. Every divider draws one on every frame, so it
+/// is no more than the quad it paints.
+struct Hairline {
+    axis: Axis,
+    color: Hsla,
+}
+
+impl Element for Hairline {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        // The line fills the handle's content box exactly, so it has nothing
+        // to give: shrinking it collapses the divider.
+        style.flex_shrink = 0.;
+        style.size = match self.axis {
+            Axis::Horizontal => size(px(1.).into(), relative(1.).into()),
+            Axis::Vertical => size(relative(1.).into(), px(1.).into()),
+        };
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        window.paint_quad(fill(bounds, self.color));
     }
 }
 
@@ -84,32 +165,33 @@ pub(crate) fn render_resize_handle_with(
     cx: &mut App,
 ) -> AnyElement {
     let axis = handle.axis();
-    let (target_length, target_opacity) = indicator(handle.state());
     let motion = cx.theme().motion_tokens();
     let policy = Transition::new(motion.duration_fast).easing(motion.easing_move.clone());
 
-    // Both values are sampled on every frame the handle is rendered, whatever
-    // it is showing. A transition asks for a frame only while it is moving, so
-    // a resting handle costs nothing; sampling it only while the pill is up
-    // would instead leave the retained value frozen wherever it was when the
-    // pill went away, and the next hover would start from there.
-    let length = transition(
-        "resizable-handle-indicator-length",
-        target_length,
-        policy.clone(),
+    // Sampled on every frame the handle is rendered, whatever it is showing. A
+    // transition asks for a frame only while it is moving, so a resting handle
+    // costs nothing; sampling it only while the pill is up would instead leave
+    // the retained value frozen wherever it was when the pill went away, and the
+    // next hover would start from there.
+    let Indicator { length, opacity } = transition(
+        "resizable-handle-indicator",
+        Indicator::new(handle.state()),
+        policy,
         window,
         cx,
     );
     // An overshooting theme curve may carry the length past its target, but
     // the opacity has to stay a valid alpha.
-    let opacity = transition(
-        "resizable-handle-indicator-opacity",
-        target_opacity,
-        policy,
-        window,
-        cx,
-    )
-    .clamp(0., 1.);
+    let opacity = opacity.clamp(0., 1.);
+
+    if length <= px(0.5) {
+        let color = if line {
+            cx.theme().border
+        } else {
+            gpui::transparent_black()
+        };
+        return Hairline { axis, color }.into_any_element();
+    }
 
     div()
         // The hairline fills the handle's content area exactly, so it has
@@ -126,7 +208,7 @@ pub(crate) fn render_resize_handle_with(
             Axis::Horizontal => line.w(px(1.)).h_full().items_center(),
             _ => line.h(px(1.)).w_full().items_start().justify_center(),
         })
-        .when(length > px(0.5), |line| {
+        .map(|line| {
             let pill = div()
                 // `flex_none` keeps the one-pixel line from squashing it.
                 .flex_none()
@@ -159,4 +241,62 @@ pub(crate) fn render_resize_handle_with(
             })
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Context, TestAppContext, VisualTestContext, point, size};
+
+    use super::*;
+
+    struct Split;
+
+    impl Render for Split {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(400.)).h(px(100.)).child(
+                h_resizable("split")
+                    .child(resizable_panel().size(px(200.)).child(div().size_full()))
+                    .child(resizable_panel().size(px(200.)).child(div().size_full())),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_keyboard_focused_handle_shows_a_focus_ring(cx: &mut TestAppContext) {
+        cx.update(crate::theme::init);
+        let (_, cx) = cx.add_window_view(|_, _| Split);
+        let rings = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let color = gpui::Background::from(cx.theme().ring.alpha(0.5));
+                let scale = window.scale_factor();
+                let mut rings: Vec<_> = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|quad| quad.background == color)
+                    .map(|quad| quad.bounds.map(|value| px(value.as_f32() / scale)))
+                    .collect();
+                // A rounded quad is painted in strips that all name its bounds.
+                rings.dedup();
+                rings
+            })
+        };
+        for _ in 0..2 {
+            cx.update(|window, cx| crate::test_redraw(window, cx));
+        }
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.update(|window, cx| crate::test_redraw(window, cx));
+        assert_eq!(rings(cx), [], "programmatic focus must not draw a ring");
+
+        cx.simulate_keystrokes("right");
+        cx.update(|window, cx| crate::test_redraw(window, cx));
+        // Around the divider, which the key moved from 200 to 210.
+        assert_eq!(
+            rings(cx),
+            [gpui::bounds(
+                point(px(207.), px(0.)),
+                size(px(7.), px(100.))
+            )],
+            "keyboard focus must be visible"
+        );
+    }
 }
