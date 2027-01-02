@@ -368,23 +368,18 @@ impl RopeExt for Rope {
             return None;
         }
 
-        let mut left = String::new();
         let offset = self.clip_offset(offset, Bias::Left);
-        for c in self.chars_at(offset).reversed() {
-            if is_word_char(c) {
-                left.insert(0, c);
-            } else {
-                break;
-            }
-        }
-        let start = offset.saturating_sub(left.len());
-
-        let right = self
+        // Only byte lengths are needed. Prepending to a string copies the
+        // entire prefix on every step through a long identifier.
+        let start = self
+            .chars_at(offset)
+            .reversed()
+            .take_while(|c| is_word_char(*c))
+            .fold(offset, |start, c| start - c.len_utf8());
+        let end = self
             .chars_at(offset)
             .take_while(|c| is_word_char(*c))
-            .collect::<String>();
-
-        let end = offset + right.len();
+            .fold(offset, |end, c| end + c.len_utf8());
 
         if start == end { None } else { Some(start..end) }
     }
@@ -903,6 +898,17 @@ mod tests {
         assert_eq!(rope.word_at(44), "Rope");
         assert_eq!(rope.word_range(44), Some(42..46));
         assert_eq!(rope.word_at(45), "Rope");
+    }
+
+    #[test]
+    fn word_range_spans_chunks_and_clips_inside_a_character() {
+        let word = "café_中".repeat(2048);
+        let rope = Rope::from(format!("({word})"));
+        let expected = 1..1 + word.len();
+        for offset in [1, word.len() / 2, word.len(), expected.end] {
+            assert_eq!(rope.word_range(offset), Some(expected.clone()));
+        }
+        assert_eq!(rope.word_range(0), None);
     }
 
     #[test]
