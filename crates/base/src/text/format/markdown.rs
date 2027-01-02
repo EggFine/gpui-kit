@@ -433,7 +433,15 @@ fn inline_html_tag(node: &Node) -> Option<(bool, Cow<'_, str>, &str)> {
         return None;
     };
     let inner = html.value.trim().strip_prefix('<')?.strip_suffix('>')?;
-    if inner.ends_with('/') {
+    // In <a href=/docs/> the slash belongs to the unquoted
+    // value. A space or a closing quote before it makes the tag self-closing.
+    if inner.ends_with('/')
+        && !inner.rsplit_once('=').is_some_and(|(_, value)| {
+            !value
+                .trim_start()
+                .contains(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\''))
+        })
+    {
         return None;
     }
     let (closing, rest) = match inner.strip_prefix('/') {
@@ -4074,6 +4082,20 @@ mod tests {
 
     /// The attributes of an inline `<a>` hold character references, as the ones
     /// of block HTML do; one without its semicolon is part of the URL.
+    #[test]
+    fn inline_html_keeps_the_trailing_slash_of_an_unquoted_url() {
+        let source =
+            r#"Go <a href=/docs/>home</a> or <a href=x />away</a> and <a href="y"/>elsewhere</a>."#;
+        let document = parse(source, &mut NodeContext::default()).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(
+            links(paragraph),
+            [("home".to_string(), "/docs/".to_string())]
+        );
+    }
+
     #[test]
     fn inline_html_link_attributes_are_decoded() {
         let source = concat!(
