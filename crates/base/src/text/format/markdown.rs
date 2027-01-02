@@ -1198,20 +1198,50 @@ fn decoded_number(number: &str, radix: u32) -> Option<String> {
 /// The code of a span written as `raw` whose `value` has line endings, each of
 /// them one byte. Code with a space at both ends loses these two, and a line
 /// ending is such a space too, but not to the parser.
-fn wrapped_code(value: &str, raw: &str) -> String {
-    let code = value.replace("\r\n", "\n");
-    let space = [' ', '\r', '\n'];
-    let raw = raw.trim_matches('`');
-    let has_lost_spaces = raw.starts_with(' ') && raw.ends_with(' ');
-    match code
-        .strip_prefix(space)
-        .and_then(|code| code.strip_suffix(space))
-    {
-        Some(inner) if !has_lost_spaces && !inner.trim_matches(space).is_empty() => {
-            inner.to_string()
+fn wrapped_code<'a>(value: &'a str, raw: &str) -> Cow<'a, str> {
+    let mut code = Cow::Borrowed(value);
+    if value.contains('\r') {
+        let mut lines = value.split('\r');
+        let mut text = String::with_capacity(value.len());
+        text.push_str(lines.next().unwrap_or_default());
+        for line in lines {
+            if !line.starts_with('\n') {
+                text.push('\r');
+            }
+            text.push_str(line);
         }
-        _ => code,
+        code = Cow::Owned(text);
     }
+    let is_space = |byte: &u8| matches!(byte, b' ' | b'\r' | b'\n');
+    let bytes = code.as_bytes();
+    if !(bytes.first().is_some_and(is_space) && bytes.last().is_some_and(is_space)) {
+        return code;
+    }
+    // The parser may have taken them off already, which shows at the start. The
+    // end does not tell: a space before closing backticks that start a line can
+    // be the indent there or belong to a quote's `>`.
+    let spaces = |text: &str| text.bytes().take_while(|&byte| byte == b' ').count();
+    let has_lost_spaces = spaces(raw.trim_start_matches('`')) > spaces(value);
+    if has_lost_spaces || bytes.iter().all(|byte| is_space(byte)) {
+        return code;
+    }
+    let inner = 1..code.len() - 1;
+    match code {
+        Cow::Borrowed(code) => Cow::Borrowed(&code[inner]),
+        Cow::Owned(code) => Cow::Owned(code[inner].to_string()),
+    }
+}
+
+/// `code` with a space for each line ending. Done byte by byte, as streamed
+/// Markdown is parsed over and over and `str::replace` takes longer.
+fn line_endings_as_spaces(code: String) -> String {
+    let mut bytes = code.into_bytes();
+    for byte in &mut bytes {
+        if matches!(byte, b'\r' | b'\n') {
+            *byte = b' ';
+        }
+    }
+    String::from_utf8(bytes).expect("only ASCII bytes change into others")
 }
 
 fn code_source_segments(
@@ -1392,22 +1422,26 @@ fn parse_paragraph(
         Node::InlineCode(val) => {
             // CommonMark turns the line endings inside a code span into spaces.
             // The source is matched with them in place, one byte each too.
-            let code = if val.value.contains(['\r', '\n']) {
-                let raw = node
-                    .position()
-                    .and_then(|position| source.get(position.start.offset..position.end.offset));
-                Cow::Owned(wrapped_code(&val.value, raw.unwrap_or_default()))
-            } else {
-                Cow::Borrowed(val.value.as_str())
-            };
-            text = code.replace(['\r', '\n'], " ");
-            let span = node.position().map(|position| Span {
+            let position = val.position.as_ref();
+            let wrapped = position
+                .filter(|position| position.start.line != position.end.line)
+                .map(|position| {
+                    let raw = source.get(position.start.offset..position.end.offset);
+                    wrapped_code(&val.value, raw.unwrap_or_default())
+                });
+            let span = position.map(|position| Span {
                 start: cx.offset + position.start.offset,
                 end: cx.offset + position.end.offset,
             });
+            let code = wrapped.as_deref().unwrap_or(&val.value);
+            let segments = code_source_segments(source, code, span, cx.offset);
+            text = match wrapped {
+                Some(code) => line_endings_as_spaces(code.into_owned()),
+                None => val.value.clone(),
+            };
             paragraph.push(
                 InlineNode::new(text.clone())
-                    .source_segments(code_source_segments(source, &code, span, cx.offset))
+                    .source_segments(segments)
                     .marks(vec![(0..text.len(), TextMark::default().code())]),
             );
         }
@@ -3450,6 +3484,8 @@ mod tests {
             // A space at both ends is taken off, whichever way it is written.
             ("Run ``\ncargo\n`` first.", "Run cargo first."),
             ("Run ``\r\ncargo `` first.", "Run cargo first."),
+            ("> Run `` cargo\n> `` first.", "Run cargo first."),
+            ("- Run `` cargo\n  `` first.", "Run cargo first."),
         ] {
             let document = parse(source, &mut NodeContext::default()).unwrap();
             assert_eq!(document.text().trim(), text, "source: {source:?}");
