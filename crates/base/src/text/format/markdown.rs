@@ -521,11 +521,10 @@ fn inline_html_mark(name: &str, attrs: &str) -> Option<TextMark> {
         "sup" => TextMark::default().superscript(),
         "sub" => TextMark::default().subscript(),
         "mark" => {
-            let color = super::html::mark_color_from_values(
-                inline_html_attr(attrs, "color"),
-                inline_html_attr(attrs, "style"),
-            )
-            .unwrap_or_else(super::html::default_mark_color);
+            let color = inline_html_attr(attrs, "color").map(decode_entities);
+            let style = inline_html_attr(attrs, "style").map(decode_entities);
+            let color = super::html::mark_color_from_values(color.as_deref(), style.as_deref())
+                .unwrap_or_else(super::html::default_mark_color);
             TextMark::default().highlight(color)
         }
         _ => return None,
@@ -3926,6 +3925,22 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    #[test]
+    fn inline_mark_decodes_color_and_style_entities() {
+        let source = r#"<mark color="&#35;ff0000">red</mark> and <mark style="background-color: &#x23;336699">blue</mark>"#;
+        let document = parse(source, &mut NodeContext::default()).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(
+            highlight_runs(paragraph),
+            [
+                ("red".into(), gpui::rgb(0xff0000).into()),
+                ("blue".into(), gpui::rgb(0x336699).into()),
+            ]
+        );
     }
 
     /// Inline `<mark>` is paired like `<strong>` and keeps the same color
