@@ -1187,6 +1187,7 @@ impl TextViewState {
         // (virtualized) views that won't repaint don't leak stale selection
         // text into a new cross-view copy.
         self.parsed_content.document.clear_selection();
+        self.selection_adapter.reset_scrolled_out_ends();
     }
 
     fn reset_selection_and_adapter(&mut self, cx: &mut App) {

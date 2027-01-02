@@ -473,6 +473,14 @@ impl TextViewSelectionAdapter {
         self.frame.borrow_mut().scrolled_out.clear();
     }
 
+    /// Has the blocks that are kept out of view selected again, also by the
+    /// same ends. Call it when their selection is cleared.
+    pub(super) fn reset_scrolled_out_ends(&self) {
+        for block in &mut self.frame.borrow_mut().scrolled_out {
+            block.ends = None;
+        }
+    }
+
     /// Registers `projection` as it paints, with the table cell it is in.
     pub(super) fn register_copy_projection(&self, projection: CopyProjection, cx: &App) {
         let cell = GlobalState::global(cx).table_cell();

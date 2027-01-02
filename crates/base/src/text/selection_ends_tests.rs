@@ -342,6 +342,35 @@ fn a_block_that_was_laid_out_anew_keeps_its_end_out_of_view(cx: &mut TestAppCont
     }
 }
 
+/// Extending a selection again clears what is selected and selects it anew,
+/// also in a block out of view that the selection takes the same of.
+#[gpui::test]
+fn a_block_out_of_view_stays_selected_when_the_selection_is_extended_again(
+    cx: &mut TestAppContext,
+) {
+    let all = rows(0..40);
+    let (view, cx) = setup(&all.join("\n\n"), true, SelectionFormat::Plain, cx);
+    for width in [None, Some(250.), Some(800.)] {
+        set_width(400., cx);
+        wheel(5000., &view, cx);
+        let start = before(&all[1], 5, &view, cx);
+        press(start, cx);
+        release(start, cx);
+        wheel(-400., &view, cx);
+        for ix in [12, 13] {
+            let end = before(&all[ix], 5, &view, cx);
+            shift_click(end, cx);
+            draw(cx);
+        }
+        match width {
+            Some(width) => set_width(width, cx),
+            None => view.update(cx, |view, cx| view.invalidate_inline_layout(cx)),
+        }
+        let rows = all[2..13].join("\n");
+        assert_eq!(copied(cx), format!("words\n{rows}\nrow13"), "{width:?}");
+    }
+}
+
 /// A new width alone can bring a block into view or push it out. In view it is
 /// selected as it is laid out there, and out of view as it last was in view.
 #[gpui::test]
