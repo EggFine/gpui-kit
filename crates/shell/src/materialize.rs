@@ -667,6 +667,7 @@ impl Behavior {
             || !self.on_action.is_empty()
             || self.key_context.is_some()
             || self.window_control_area.is_some()
+            || !self.dock_commands.is_empty()
     }
 }
 

@@ -631,3 +631,54 @@ export default class Probe extends View {
         "the size edit must emit the event persistence listens to: {tree}"
     );
 }
+
+#[gpui::test]
+fn dock_commands_work_without_an_explicit_id(cx: &mut TestAppContext) {
+    const SOURCE: &str = r#"
+import { View, div } from "gpui-kit";
+import { v_flex, DockArea, dock_area, dock_content } from "gpui-base";
+
+class Scratch extends View { render() { return div().child("scratch"); } }
+
+export default class Workspace extends View {
+  init(_props, cx) {
+    this.dock = DockArea.new("workspace");
+    this.dock.add_panel(cx.new(Scratch), { name: "scratch", placement: "left", size: 200 });
+    this.dock.on("layout_changed", (cx) => cx.notify());
+  }
+
+  render() {
+    return v_flex()
+      .size_full()
+      .child(div().h(10).child("open:" + this.dock.is_dock_open("left")))
+      .child(
+        dock_area(this.dock)
+          .flex_1()
+          .dock((dock) =>
+            v_flex()
+              .size_full()
+              .child(div().h(20).toggle_dock(dock).child("v"))
+              .child(dock_content().flex_1()),
+          ),
+      );
+  }
+}
+"#;
+    let (view, window) = run(cx, SOURCE);
+    let mut context = VisualTestContext::from_window(window, cx);
+    context.simulate_resize(size(px(800.), px(600.)));
+    context.update(|window, cx| window.draw(cx).clear(cx));
+    context.run_until_parked();
+
+    assert!(described(&mut context, &view).contains("open:true"));
+
+    context.simulate_click(point(px(60.), px(20.)), Modifiers::default());
+    context.run_until_parked();
+    context.update(|window, cx| window.draw(cx).clear(cx));
+
+    let closed = described(&mut context, &view);
+    assert!(
+        closed.contains("open:false"),
+        "a dock command without .id(...) must still wire its handler: {closed}"
+    );
+}
