@@ -223,58 +223,99 @@ pub(crate) fn parse(source: &str, cx: &mut NodeContext) -> Result<ParsedDocument
                 with_math.push(ix);
             }
         }
-        if !with_math.is_empty() && source.contains("]:") {
-            let mut initials = 0;
-            with_math
-                .iter()
-                .for_each(|&ix| collect_initials(&blocks[ix], source, &mut initials));
-            if initials != 0 {
+        if !with_math.is_empty() {
+            blocks.iter().for_each(|block| labels.add_initials(block));
+        }
+        let mut with_markup = Vec::new();
+        for (done, &ix) in with_math.iter().enumerate() {
+            let Some(children) = blocks[ix].children_mut() else {
+                continue;
+            };
+            let mut spliced = flatten_unclaimed_math(children, source, &mut labels, &prose, cx);
+            if labels.is_missing {
+                let mut wanted = 0;
+                with_math[done..]
+                    .iter()
+                    .for_each(|&ix| wanted_initials(&blocks[ix], source, &mut wanted));
                 blocks
                     .iter()
-                    .for_each(|block| labels.collect(block, initials));
+                    .for_each(|block| labels.collect(block, wanted));
+                labels.is_missing = false;
+                if let Some(children) = blocks[ix].children_mut() {
+                    spliced |= flatten_unclaimed_math(children, source, &mut labels, &prose, cx);
+                }
+            }
+            if spliced {
+                with_markup.push(ix);
             }
         }
-        for ix in with_math {
-            if let Some(children) = blocks[ix].children_mut()
-                && flatten_unclaimed_math(children, source, &labels, &prose, cx)
-            {
-                // The markup inside the math now nests in what is around it.
-                flatten_too_deep_block(&mut blocks[ix], source);
-            }
+        // The markup inside the math now nests in what is around it. Not any
+        // sooner: a block shown as text has no definitions to collect.
+        for ix in with_markup {
+            flatten_too_deep_block(&mut blocks[ix], source);
         }
     }
     Ok(ast_to_document(source, root, cx))
 }
 
+/// The bit for an identifier that starts with `byte`. All that don't start with
+/// an ASCII character share one.
+fn initial(byte: u8) -> u128 {
+    1 << byte.to_ascii_lowercase().min(127)
+}
+
 /// Adds to `initials` what the labels in the inline math in `node` can start
-/// with: a bit for an ASCII character, all bits for any other.
-fn collect_initials(node: &Node, source: &str, initials: &mut u128) {
+/// with.
+fn wanted_initials(node: &Node, source: &str, initials: &mut u128) {
     if let Node::InlineMath(math) = node {
-        if !math.value.contains('[') {
-            return;
-        }
         // Not the value, which lacks the escapes of a table cell.
-        let literal = node
-            .position()
+        let literal = math
+            .position
+            .as_ref()
             .and_then(|position| source.get(position.start.offset..position.end.offset))
             .unwrap_or_default();
-        for (ix, _) in literal.match_indices('[') {
-            let label = literal[ix + 1..].trim_start_matches(LABEL_SPACE);
-            *initials |= match label.bytes().next() {
-                Some(byte) if byte.is_ascii() => 1 << byte.to_ascii_lowercase(),
-                Some(_) => u128::MAX,
-                None => 0,
-            };
-        }
+        label_starts(literal, |initial| {
+            *initials |= initial;
+            false
+        });
+        return;
     }
     for child in node.children().into_iter().flatten() {
-        collect_initials(child, source, initials);
+        wanted_initials(child, source, initials);
     }
 }
 
-/// The identifiers of what a document defines.
+/// Calls `is_found` with what the label after each bracket in `literal` can
+/// start with, until it returns `true`. Returns whether it did. Much math holds
+/// brackets that are no reference, so this only looks at the bytes.
+fn label_starts(literal: &str, mut is_found: impl FnMut(u128) -> bool) -> bool {
+    let mut bytes = literal.as_bytes().iter();
+    while bytes.any(|&byte| byte == b'[') {
+        let first = bytes
+            .clone()
+            .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
+        let initials = match first {
+            Some(&byte) if byte.is_ascii() => initial(byte),
+            // Its identifier can start with any character.
+            Some(_) => u128::MAX,
+            None => 0,
+        };
+        if is_found(initials) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The identifiers of what a document defines. There can be many that no math
+/// refers to, so they are collected only when some math may refer to one.
 #[derive(Default)]
 struct Labels {
+    /// What all of them start with.
+    initials: u128,
+    /// Whether math was left as it is because it may refer to one of them and
+    /// they are not collected yet.
+    is_missing: bool,
     links: HashSet<String>,
     footnotes: HashSet<String>,
 }
@@ -287,11 +328,30 @@ enum Target {
 }
 
 impl Labels {
-    /// Adds what `node` defines and that starts with one of `initials`. There
-    /// can be many definitions that no math refers to.
+    /// Adds what the identifiers that `node` defines start with.
+    fn add_initials(&mut self, node: &Node) {
+        match node {
+            Node::Definition(definition) => {
+                self.initials |= definition.identifier.bytes().next().map_or(0, initial);
+            }
+            Node::FootnoteDefinition(_) => self.initials |= initial(b'^'),
+            // These hold no blocks.
+            Node::Paragraph(_) | Node::Heading(_) | Node::Table(_) => return,
+            _ => {}
+        }
+        for child in node.children().into_iter().flatten() {
+            self.add_initials(child);
+        }
+    }
+
+    /// Whether a bracket in `literal` starts like one of them.
+    fn may_be_in(&self, literal: &str) -> bool {
+        self.initials != 0 && label_starts(literal, |initials| initials & self.initials != 0)
+    }
+
+    /// Adds what `node` defines and that starts with one of `initials`.
     fn collect(&mut self, node: &Node, initials: u128) {
-        let is_wanted =
-            |byte: u8| !byte.is_ascii() || initials & (1 << byte.to_ascii_lowercase()) != 0;
+        let is_wanted = |byte: u8| initials & initial(byte) != 0;
         match node {
             Node::Definition(definition) => {
                 if definition.identifier.bytes().next().is_some_and(is_wanted) {
@@ -349,6 +409,10 @@ fn identifier(label: &str) -> String {
             identifier.push(' ');
         }
         identifier.push_str(word);
+    }
+    if identifier.is_ascii() {
+        identifier.make_ascii_lowercase();
+        return identifier;
     }
     identifier.to_lowercase().to_uppercase().to_lowercase()
 }
@@ -442,13 +506,17 @@ fn may_hold_address(text: &str) -> bool {
                 .any(|bytes| bytes.eq_ignore_ascii_case(b"www"))
 }
 
-/// Whether brackets are the only markup in `literal`, which is one line.
+/// Whether brackets are the only markup in `literal`, which is one line, and no
+/// address follows them: without a definition they stay as they are written.
 fn holds_only_brackets(literal: &str) -> bool {
-    !literal.bytes().any(|byte| {
-        matches!(
-            byte,
-            b'<' | b'*' | b'_' | b'`' | b'~' | b'\\' | b'&' | b'{' | b'\n' | b'\r'
-        )
+    let mut previous = 0;
+    literal.bytes().all(|byte| {
+        let follows_bracket = std::mem::replace(&mut previous, byte) == b']';
+        match byte {
+            b'<' | b'*' | b'_' | b'`' | b'~' | b'\\' | b'&' | b'{' | b'\n' | b'\r' => false,
+            b'(' => !follows_bracket,
+            _ => true,
+        }
     }) && !may_hold_address(literal)
 }
 
@@ -624,7 +692,7 @@ fn definitions_for(literal: &str, labels: &Labels) -> String {
 fn flatten_unclaimed_math(
     children: &mut Vec<Node>,
     source: &str,
-    labels: &Labels,
+    labels: &mut Labels,
     options: &ParseOptions,
     cx: &NodeContext,
 ) -> bool {
@@ -666,7 +734,7 @@ fn flatten_unclaimed_math(
 fn reparse_as_prose(
     node: &Node,
     source: &str,
-    labels: &Labels,
+    labels: &mut Labels,
     options: &ParseOptions,
 ) -> Option<Vec<Node>> {
     let position = node.position()?.clone();
@@ -675,8 +743,14 @@ fn reparse_as_prose(
         return None;
     }
     let mut blocks = Vec::new();
-    if labels.is_empty() || !literal.contains('[') {
+    if !labels.may_be_in(literal) {
+        if holds_only_brackets(literal) {
+            return None;
+        }
         blocks = to_prose(literal, options)?;
+    } else if labels.is_empty() {
+        labels.is_missing = true;
+        return None;
     } else if let Some(references) = plain_references(literal, labels) {
         // Parsing costs more the more is defined, and most references can be
         // read without it.
@@ -707,12 +781,16 @@ fn reparse_as_prose(
     }
     if blocks.is_empty() {
         let definitions = definitions_for(literal, labels);
-        blocks = to_prose(&format!("{literal}{definitions}"), options)?;
-        blocks.retain(|block| {
-            block
-                .position()
-                .is_some_and(|position| position.start.offset < literal.len())
-        });
+        if definitions.is_empty() {
+            blocks = to_prose(literal, options)?;
+        } else {
+            blocks = to_prose(&format!("{literal}{definitions}"), options)?;
+            blocks.retain(|block| {
+                block
+                    .position()
+                    .is_some_and(|position| position.start.offset < literal.len())
+            });
+        }
     }
     // Most math holds no markup, and has no nesting to check.
     if let [Node::Paragraph(paragraph)] = blocks.as_slice()
@@ -4261,6 +4339,7 @@ mod tests {
             panic!("expected definitions");
         };
         let mut labels = Labels::default();
+        labels.add_initials(&defined);
         labels.collect(&defined, u128::MAX);
         for (literal, plain) in [
             ("$5 [x y][a], [B.c] and [^1], not [x] to $", Some(3)),
@@ -4286,7 +4365,7 @@ mod tests {
             let references = plain_references(literal, &labels);
             assert_eq!(references.map(|found| found.len()), plain, "{literal}");
 
-            let children = reparse_as_prose(&math(literal), literal, &labels, &options);
+            let children = reparse_as_prose(&math(literal), literal, &mut labels, &options);
             let blocks = to_prose(&format!("{literal}{definitions}"), &options).unwrap();
             let expected = blocks[0].children().unwrap();
             match children {
@@ -4295,14 +4374,76 @@ mod tests {
             }
         }
 
+        // Without a label to look for, only brackets that may be a link or hold
+        // other markup take a second parse.
+        for (literal, count) in [
+            ("$5 [not a label][x] ![y] (z) to $", None),
+            ("$5 [x](u) to $", Some(3)),
+            ("$5 [*x*] to $", Some(3)),
+            ("$5 [www.a.com] to $", Some(3)),
+        ] {
+            let children =
+                reparse_as_prose(&math(literal), literal, &mut Labels::default(), &options);
+            assert_eq!(children.map(|children| children.len()), count, "{literal}");
+        }
+
         // Shown as it is written, like any text that nests too deep.
         let deep = format!(
             "$5 {}[a]{} $",
             "*a **b ".repeat(1_000),
             " b** a*".repeat(1_000)
         );
-        let children = reparse_as_prose(&math(&deep), &deep, &labels, &options).unwrap();
+        let children = reparse_as_prose(&math(&deep), &deep, &mut labels, &options).unwrap();
         assert!(matches!(&children[..], [Node::Text(text)] if text.value == deep));
+    }
+
+    /// Labels are collected only when what a bracket in the math starts with
+    /// fits a definition, in whatever case either is written.
+    #[test]
+    fn labels_in_math_start_like_their_definitions() {
+        let options = NodeContext::default().markdown_extensions.parse_options();
+        for (label, defined) in [
+            ("[a b]", "[A b]"),
+            ("[ \n A]", "[a]"),
+            ("[x][\u{c9}]", "[\u{e9}]"),
+            ("[\u{17f}a]", "[sa]"),
+            ("[sa]", "[\u{17f}a]"),
+            ("[\u{212a}]", "[k]"),
+            ("[^1]", "[^1]"),
+            ("[^a b]", "[^a b]"),
+            ("[\\]]", "[\\]]"),
+        ] {
+            let source = format!("It cost $5 {label} then, $10 now.\n\n> - {defined}: u");
+            let Some(Ok(root)) = to_mdast(&source, &options) else {
+                panic!("expected a document");
+            };
+            let mut labels = Labels::default();
+            labels.add_initials(&root);
+            let mut wanted = 0;
+            wanted_initials(&root, &source, &mut wanted);
+            assert_ne!(labels.initials & wanted, 0, "{source}");
+
+            let document = parse(&source, &mut NodeContext::default()).unwrap();
+            assert!(!document.text().contains(label), "{source}");
+        }
+    }
+
+    /// A block that nests too deep only once its math is parsed still defines
+    /// what other math refers to.
+    #[test]
+    fn math_finds_the_definitions_of_a_block_shown_as_text() {
+        let source = format!(
+            "{} $5 *b* to $\n>\n> [a]: u\n\nIt cost $5 [a] *b* then, $10 now.",
+            ">".repeat(MAX_NESTING_DEPTH - 2)
+        );
+        let document = parse(&source, &mut NodeContext::default()).unwrap();
+        let [BlockNode::Paragraph(quote), BlockNode::Paragraph(paragraph)] =
+            document.blocks.as_slice()
+        else {
+            panic!("expected two paragraphs, got {:?}", document.blocks);
+        };
+        assert!(quote.text().starts_with(">>"));
+        assert_eq!(paragraph.text(), "It cost $5 a b then, $10 now.");
     }
 
     fn math(literal: &str) -> Node {
