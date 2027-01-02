@@ -5001,6 +5001,9 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// If offset falls on a hidden (folded) line, clamp backward to the end of
     /// the fold header line (last visible position before the fold).
     fn clamp_offset_to_visible_backward(&self, offset: usize) -> usize {
+        if self.display_map.folded_ranges().is_empty() {
+            return offset;
+        }
         let line = self.text.offset_to_point(offset).row;
         if self.display_map.is_buffer_line_hidden(line) {
             for fold in self.display_map.folded_ranges() {
@@ -5015,6 +5018,9 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// If offset falls on a hidden (folded) line, clamp forward to the start of
     /// the fold end line (first visible position after the fold).
     fn clamp_offset_to_visible_forward(&self, offset: usize) -> usize {
+        if self.display_map.folded_ranges().is_empty() {
+            return offset;
+        }
         let line = self.text.offset_to_point(offset).row;
         if self.display_map.is_buffer_line_hidden(line) {
             for fold in self.display_map.folded_ranges() {
