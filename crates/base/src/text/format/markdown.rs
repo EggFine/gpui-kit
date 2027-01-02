@@ -433,14 +433,26 @@ fn inline_html_tag(node: &Node) -> Option<(bool, Cow<'_, str>, &str)> {
         return None;
     };
     let inner = html.value.trim().strip_prefix('<')?.strip_suffix('>')?;
-    if inner.ends_with('/') {
+    // In <a href=/docs/> the slash belongs to the unquoted
+    // value. A space or a closing quote before it makes the tag self-closing.
+    if inner.ends_with('/')
+        && !inner.rsplit_once('=').is_some_and(|(_, value)| {
+            !value
+                .trim_start()
+                .contains(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\''))
+        })
+    {
         return None;
     }
     let (closing, rest) = match inner.strip_prefix('/') {
         Some(rest) => (true, rest),
         None => (false, inner),
     };
-    let name_len = rest.chars().take_while(char::is_ascii_alphanumeric).count();
+    // A custom element such as <q-card> must not pair as a <q> tag.
+    let name_len = rest
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        .count();
     let mut name = Cow::Borrowed(&rest[..name_len]);
     if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
         name.to_mut().make_ascii_lowercase();
@@ -509,11 +521,10 @@ fn inline_html_mark(name: &str, attrs: &str) -> Option<TextMark> {
         "sup" => TextMark::default().superscript(),
         "sub" => TextMark::default().subscript(),
         "mark" => {
-            let color = super::html::mark_color_from_values(
-                inline_html_attr(attrs, "color"),
-                inline_html_attr(attrs, "style"),
-            )
-            .unwrap_or_else(super::html::default_mark_color);
+            let color = inline_html_attr(attrs, "color").map(decode_entities);
+            let style = inline_html_attr(attrs, "style").map(decode_entities);
+            let color = super::html::mark_color_from_values(color.as_deref(), style.as_deref())
+                .unwrap_or_else(super::html::default_mark_color);
             TextMark::default().highlight(color)
         }
         _ => return None,
@@ -1195,6 +1206,55 @@ fn decoded_number(number: &str, radix: u32) -> Option<String> {
     Some(character.to_string())
 }
 
+/// The code of a span written as `raw` whose `value` has line endings, each of
+/// them one byte. Code with a space at both ends loses these two, and a line
+/// ending is such a space too, but not to the parser.
+fn wrapped_code<'a>(value: &'a str, raw: &str) -> Cow<'a, str> {
+    let mut code = Cow::Borrowed(value);
+    if value.contains('\r') {
+        let mut lines = value.split('\r');
+        let mut text = String::with_capacity(value.len());
+        text.push_str(lines.next().unwrap_or_default());
+        for line in lines {
+            if !line.starts_with('\n') {
+                text.push('\r');
+            }
+            text.push_str(line);
+        }
+        code = Cow::Owned(text);
+    }
+    let is_space = |byte: &u8| matches!(byte, b' ' | b'\r' | b'\n');
+    let bytes = code.as_bytes();
+    if !(bytes.first().is_some_and(is_space) && bytes.last().is_some_and(is_space)) {
+        return code;
+    }
+    // The parser may have taken them off already, which shows at the start. The
+    // end does not tell: a space before closing backticks that start a line can
+    // be the indent there or belong to a quote's `>`.
+    let spaces = |text: &str| text.bytes().take_while(|&byte| byte == b' ').count();
+    let has_lost_spaces = spaces(raw.trim_start_matches('`')) > spaces(value);
+    if has_lost_spaces || bytes.iter().all(|byte| is_space(byte)) {
+        return code;
+    }
+    let inner = 1..code.len() - 1;
+    match code {
+        Cow::Borrowed(code) => Cow::Borrowed(&code[inner]),
+        Cow::Owned(code) => Cow::Owned(code[inner].to_string()),
+    }
+}
+
+/// `code` with a space for each line ending. Done byte by byte, as streamed
+/// Markdown is parsed over and over and `str::replace` takes longer.
+fn line_endings_as_spaces(code: String) -> String {
+    let mut bytes = code.into_bytes();
+    for byte in &mut bytes {
+        if matches!(byte, b'\r' | b'\n') {
+            *byte = b' ';
+        }
+    }
+    String::from_utf8(bytes).expect("only ASCII bytes change into others")
+}
+
 fn code_source_segments(
     source: &str,
     code: &str,
@@ -1371,14 +1431,28 @@ fn parse_paragraph(
             );
         }
         Node::InlineCode(val) => {
-            text = val.value.clone();
-            let span = node.position().map(|position| Span {
+            // CommonMark turns the line endings inside a code span into spaces.
+            // The source is matched with them in place, one byte each too.
+            let position = val.position.as_ref();
+            let wrapped = position
+                .filter(|position| position.start.line != position.end.line)
+                .map(|position| {
+                    let raw = source.get(position.start.offset..position.end.offset);
+                    wrapped_code(&val.value, raw.unwrap_or_default())
+                });
+            let span = position.map(|position| Span {
                 start: cx.offset + position.start.offset,
                 end: cx.offset + position.end.offset,
             });
+            let code = wrapped.as_deref().unwrap_or(&val.value);
+            let segments = code_source_segments(source, code, span, cx.offset);
+            text = match wrapped {
+                Some(code) => line_endings_as_spaces(code.into_owned()),
+                None => val.value.clone(),
+            };
             paragraph.push(
                 InlineNode::new(text.clone())
-                    .source_segments(code_source_segments(source, &text, span, cx.offset))
+                    .source_segments(segments)
                     .marks(vec![(0..text.len(), TextMark::default().code())]),
             );
         }
@@ -3426,6 +3500,75 @@ mod tests {
         assert_eq!(image.height, None);
     }
 
+    /// A line ending inside a code span is a space, so a span that the source
+    /// wraps does not break the line wherever that was.
+    #[test]
+    fn test_line_ending_in_a_code_span_is_a_space() {
+        for (source, text) in [
+            (
+                "Run `cargo test\n--all` first.",
+                "Run cargo test --all first.",
+            ),
+            (
+                "Run `cargo test\r\n--all` first.",
+                "Run cargo test --all first.",
+            ),
+            (
+                "Run **`cargo test\n--all`** first.",
+                "Run cargo test --all first.",
+            ),
+            (
+                "> Run `cargo test\n> --all` first.",
+                "Run cargo test --all first.",
+            ),
+            (
+                "- Run `cargo test\n  --all` first.",
+                "Run cargo test --all first.",
+            ),
+            // A space at both ends is taken off, whichever way it is written.
+            ("Run ``\ncargo\n`` first.", "Run cargo first."),
+            ("Run ``\r\ncargo `` first.", "Run cargo first."),
+            ("> Run `` cargo\n> `` first.", "Run cargo first."),
+            ("- Run `` cargo\n  `` first.", "Run cargo first."),
+        ] {
+            let document = parse(source, &mut NodeContext::default()).unwrap();
+            assert_eq!(document.text().trim(), text, "source: {source:?}");
+        }
+
+        // Each word still maps to the place in the source it came from.
+        for source in [
+            "Run `cargo test\n--all` first.",
+            "Run `cargo test \n--all` first.",
+            "Run `\ncargo test --all\n` first.",
+            "Run `cargo test\r\n--all` first.",
+            "> Run `cargo test\n> --all` first.",
+        ] {
+            let document = parse(source, &mut NodeContext::default()).unwrap();
+            let paragraph = match &document.blocks[0] {
+                BlockNode::Blockquote { children, .. } => &children[0],
+                block => block,
+            };
+            let BlockNode::Paragraph(paragraph) = paragraph else {
+                panic!("expected a paragraph");
+            };
+            let code = &paragraph.children[1];
+            for word in ["cargo", "test", "--all"] {
+                let rendered = code.text.find(word).unwrap();
+                let segment = code
+                    .source_segments
+                    .iter()
+                    .find(|segment| segment.rendered.contains(&rendered))
+                    .unwrap();
+                assert!(segment.linear);
+                assert_eq!(
+                    segment.source.start + rendered - segment.rendered.start,
+                    source.find(word).unwrap(),
+                    "{word} in {source:?}"
+                );
+            }
+        }
+    }
+
     /// A CommonMark soft break — a bare line ending inside a paragraph —
     /// reflows to a space, so prose hard-wrapped in the source fills the
     /// available width instead of keeping the source's line structure.
@@ -3861,6 +4004,17 @@ mod tests {
     }
 
     #[test]
+    fn custom_element_names_do_not_act_like_formatting_tags() {
+        let source = "A <q-card>card</q-card> and <b-label>label</b-label> with <B>bold</B>.";
+        let document = parse(source, &mut NodeContext::default()).unwrap();
+        assert_eq!(document.text(), "A card and label with bold.\n");
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(bold_runs(paragraph), ["bold"]);
+    }
+
+    #[test]
     fn inline_html_formatting_tags_pair_across_siblings() {
         let source = "a <strong>b *c* <em>d</em></strong> e <b>f</b> <i>g</i> <del>h</del> <br> <strong>unclosed";
         let mut cx = NodeContext::default();
@@ -3903,6 +4057,22 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    #[test]
+    fn inline_mark_decodes_color_and_style_entities() {
+        let source = r#"<mark color="&#35;ff0000">red</mark> and <mark style="background-color: &#x23;336699">blue</mark>"#;
+        let document = parse(source, &mut NodeContext::default()).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(
+            highlight_runs(paragraph),
+            [
+                ("red".into(), gpui::rgb(0xff0000).into()),
+                ("blue".into(), gpui::rgb(0x336699).into()),
+            ]
+        );
     }
 
     /// Inline `<mark>` is paired like `<strong>` and keeps the same color
@@ -4059,6 +4229,20 @@ mod tests {
 
     /// The attributes of an inline `<a>` hold character references, as the ones
     /// of block HTML do; one without its semicolon is part of the URL.
+    #[test]
+    fn inline_html_keeps_the_trailing_slash_of_an_unquoted_url() {
+        let source =
+            r#"Go <a href=/docs/>home</a> or <a href=x />away</a> and <a href="y"/>elsewhere</a>."#;
+        let document = parse(source, &mut NodeContext::default()).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(
+            links(paragraph),
+            [("home".to_string(), "/docs/".to_string())]
+        );
+    }
+
     #[test]
     fn inline_html_link_attributes_are_decoded() {
         let source = concat!(

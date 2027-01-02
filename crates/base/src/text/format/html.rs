@@ -257,7 +257,12 @@ fn value_to_length(value: &str) -> Option<DefiniteLength> {
     if let Some(percent) = value.strip_suffix('%') {
         parse(percent).map(|v| relative(v / 100.))
     } else {
-        parse(value.strip_suffix("px").unwrap_or(value)).map(|v| px(v).into())
+        // CSS unit names are ASCII case-insensitive.
+        let pixels = value
+            .strip_suffix(['x', 'X'])
+            .and_then(|v| v.strip_suffix(['p', 'P']))
+            .unwrap_or(value);
+        parse(pixels).map(|v| px(v).into())
     }
 }
 
@@ -997,6 +1002,33 @@ mod tests {
     use super::trim_text;
 
     #[test]
+    fn image_alt_and_title_keep_their_whitespace() {
+        let html = r#"<img src="a.png" alt="  A  &amp; B  " title="line one&#10;&#10;line two">"#;
+        let document = super::parse(html, &mut NodeContext::default()).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!("expected an image paragraph");
+        };
+        let image = paragraph.children[0].as_image().unwrap();
+        assert_eq!(image.alt.as_deref(), Some("  A  & B  "));
+        assert_eq!(image.title.as_deref(), Some("line one\n\nline two"));
+    }
+
+    #[test]
+    fn image_with_blank_lines_survives_markdown_copy() {
+        let html =
+            r#"<img src="a.png" alt="one&#10; &#9;&#10;two" title="line one&#10;&#10;line two">"#;
+        let document = super::parse(html, &mut NodeContext::default()).unwrap();
+        let markdown = document.to_markdown();
+        let copied = super::super::markdown::parse(&markdown, &mut NodeContext::default()).unwrap();
+        let [BlockNode::Paragraph(paragraph)] = copied.blocks.as_slice() else {
+            panic!("expected a single image paragraph for {markdown:?}");
+        };
+        let image = paragraph.children[0].as_image().unwrap();
+        assert_eq!(image.alt.as_deref(), Some("one\ntwo"));
+        assert_eq!(image.title.as_deref(), Some("line one\nline two"));
+    }
+
+    #[test]
     fn test_cleanup_html() {
         let html = r#"<p>
             and
@@ -1718,6 +1750,18 @@ mod tests {
         assert_eq!(super::value_to_length("100%"), Some(relative(1.)));
         assert_eq!(super::value_to_length("56%"), Some(relative(0.56)));
         assert_eq!(super::value_to_length("240"), Some(px(240.).into()));
+    }
+
+    #[test]
+    fn image_dimensions_accept_mixed_case_pixel_units() {
+        let html = r#"<img src="a.png" style="width: 48PX; height: 24pX">"#;
+        let document = super::parse(html, &mut NodeContext::default()).unwrap();
+        let BlockNode::Paragraph(paragraph) = &document.blocks[0] else {
+            panic!("expected an image paragraph");
+        };
+        let image = paragraph.children[0].as_image().unwrap();
+        assert_eq!(image.width, Some(px(48.).into()));
+        assert_eq!(image.height, Some(px(24.).into()));
     }
 
     #[test]

@@ -1385,6 +1385,19 @@ fn fenced_code(lang: &str, code: &str) -> String {
     format!("{fence}{lang}\n{code}\n{fence}")
 }
 
+/// A blank line ends the Markdown paragraph even inside a title or image
+/// label. Keep single line breaks and leave the original attributes intact.
+fn fold_blank_lines(text: &str) -> Cow<'_, str> {
+    // Most labels and titles are a single line and need no regex.
+    if !text.contains(['\r', '\n']) {
+        return Cow::Borrowed(text);
+    }
+    static BLANK_LINES: OnceLock<regex::Regex> = OnceLock::new();
+    BLANK_LINES
+        .get_or_init(|| regex::Regex::new(r"[\r\n](?:[ \t]*[\r\n])+").unwrap())
+        .replace_all(text, "\n")
+}
+
 /// What a link or an image has between its parentheses. A space or an unpaired
 /// parenthesis would end the address early, and a backslash can escape what
 /// follows it, so such a `url` goes in angle brackets.
@@ -1421,7 +1434,9 @@ fn link_target(url: &str, title: Option<&SharedString>) -> String {
         target.push_str(url);
     }
     if let Some(title) = title {
-        let title = title.replace('\\', "\\\\").replace('"', "\\\"");
+        let title = fold_blank_lines(title)
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         target.push_str(&format!(" \"{title}\""));
     }
     target
@@ -1724,7 +1739,7 @@ fn emit_run(
 /// The Markdown source for an inline image, e.g. `![alt](url "title")`, inside
 /// its link when it has one.
 fn image_markdown(image: &ImageNode) -> String {
-    let alt = image.alt.clone().unwrap_or_default();
+    let alt = fold_blank_lines(image.alt.as_deref().unwrap_or_default());
     let markdown = format!(
         "![{}]({})",
         alt,
@@ -3933,8 +3948,8 @@ impl Paragraph {
 
 /// The element id of a block that needs one, from `kind` and the block's
 /// source start, which is unique across a parsed Markdown document. The HTML
-/// parser records no spans, so its blocks fall back to their index among
-/// their siblings: unique among them, though not across nesting levels.
+/// parser records no spans, so its blocks fall back to `ix`, which is unique
+/// too; see [`NodeRenderOptions::child_ix`].
 fn block_element_id(kind: &'static str, span: Option<Span>, ix: usize) -> ElementId {
     (kind, span.map_or(ix, |span| span.start)).into()
 }
@@ -4531,6 +4546,10 @@ impl BlockNode {
                         }
 
                         for (child_ix, child) in children.iter().enumerate() {
+                            let options = NodeRenderOptions {
+                                ix: options.child_ix(child_ix),
+                                ..options
+                            };
                             match child {
                                 BlockNode::Paragraph { .. } => {
                                     let continuation = child_ix > 0;
@@ -5043,7 +5062,7 @@ impl BlockNode {
                     };
                     node.render_block(
                         NodeRenderOptions {
-                            ix,
+                            ix: options.child_ix(ix),
                             is_first,
                             prev,
                             is_last: options.is_last && ix + 1 == children.len(),
@@ -5138,6 +5157,7 @@ impl BlockNode {
                                 |window| {
                                     c.render_block(
                                         NodeRenderOptions {
+                                            ix: options.child_ix(index),
                                             is_first,
                                             prev,
                                             ..options.is_last(is_last)
@@ -5183,6 +5203,7 @@ impl BlockNode {
                             let (is_first, prev) = flow_position(children, ix);
                             child.render_block(
                                 NodeRenderOptions {
+                                    ix: options.child_ix(ix),
                                     is_first,
                                     prev,
                                     ..options
@@ -5216,7 +5237,7 @@ impl BlockNode {
                             item,
                             item_index,
                             NodeRenderOptions {
-                                ix,
+                                ix: options.child_ix(ix),
                                 ordered: *ordered,
                                 list_start: *start,
                                 ..options
@@ -6886,14 +6907,14 @@ mod tests {
             (" commit", "` commit`"),
             ("commit ", "`commit `"),
             (" ", "` `"),
-            // A line break, as `<br>` in HTML code, is read as a space.
+            // A line break, as `<br>` in HTML code, is pasted as a space.
             ("\ncommit\n", "` \ncommit\n `"),
             (" a\n", "`  a\n `"),
         ] {
             let marks = vec![(0..code.len(), TextMark::default().code())];
             let copied = reconstruct_markdown(code, &marks, 0..code.len());
             assert_eq!(copied, markdown);
-            assert_eq!(pasted(&copied), code);
+            assert_eq!(pasted(&copied), code.replace('\n', " "));
         }
         // Nothing is taken off where there are only spaces and line breaks.
         assert_eq!(code_span(" \n "), "` \n `");

@@ -243,8 +243,6 @@ div()
 ### Disabled Weekends
 
 ```rust
-use gpui_kit::component::calendar;
-
 let date_picker = cx.new(|cx| {
     DatePickerState::new(window, cx)
         .disabled_matcher(vec![0, 6]) // Sunday=0, Saturday=6
@@ -262,7 +260,7 @@ let now = ZonedDateTime::now().date();
 
 let date_picker = cx.new(|cx| {
     DatePickerState::new(window, cx)
-        .disabled_matcher(calendar::Matcher::range(
+        .disabled_matcher(Matcher::range(
             Some(now),
             now.checked_add(7.days()).ok(),
         ))
@@ -274,9 +272,13 @@ DatePicker::new(&date_picker)
 ### Disabled Date Interval
 
 ```rust
+use jiff::{ToSpan as _, ZonedDateTime};
+
+let now = ZonedDateTime::now().date();
+
 let date_picker = cx.new(|cx| {
     DatePickerState::new(window, cx)
-        .disabled_matcher(calendar::Matcher::interval(
+        .disabled_matcher(Matcher::interval(
             Some(now),
             now.checked_add(5.days()).ok()
         ))
@@ -287,24 +289,28 @@ DatePicker::new(&date_picker)
 
 ### Custom Disabled Dates
 
+Disable the first five days of each month.
+
 ```rust
-// Disable first 5 days of each month
 let date_picker = cx.new(|cx| {
     DatePickerState::new(window, cx)
-        .disabled_matcher(calendar::Matcher::custom(|date| {
-            date.day0() < 5
+        .disabled_matcher(Matcher::custom(|date| date.day() <= 5))
+});
+
+DatePicker::new(&date_picker)
+```
+
+Disable every Monday.
+
+```rust
+let date_picker = cx.new(|cx| {
+    DatePickerState::new(window, cx)
+        .disabled_matcher(Matcher::custom(|date| {
+            date.weekday() == jiff::civil::Weekday::Monday
         }))
 });
 
 DatePicker::new(&date_picker)
-
-// Disable all Mondays
-let date_picker = cx.new(|cx| {
-    DatePickerState::new(window, cx)
-        .disabled_matcher(calendar::Matcher::custom(|date| {
-            date.weekday() == jiff::civil::Weekday::Monday
-        }))
-});
 ```
 
 ## Custom Year Range
@@ -449,7 +455,7 @@ use jiff::civil::Weekday;
 
 let business_days_picker = cx.new(|cx| {
     DatePickerState::new(window, cx)
-        .disabled_matcher(calendar::Matcher::custom(|date| {
+        .disabled_matcher(Matcher::custom(|date| {
             matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday)
         }))
 });
@@ -520,7 +526,7 @@ DatePicker::new(&date_picker)
 let event_date = cx.new(|cx| {
     let mut picker = DatePickerState::new(window, cx)
         .date_format("%B %d, %Y")
-        .disabled_matcher(calendar::Matcher::custom(|date| {
+        .disabled_matcher(Matcher::custom(|date| {
             // Disable past dates
             *date < ZonedDateTime::now().date()
         }));

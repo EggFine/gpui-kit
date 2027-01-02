@@ -60,14 +60,21 @@ impl DiffParseOptions {
 }
 
 /// Source prefixes Git writes on each side: the default `a/` and `b/`, the
-/// `diff.mnemonicPrefix` pairs, `--no-index` and `diff.noprefix`.
-const GIT_PREFIXES: [(&str, &str); 7] = [
+/// `diff.mnemonicPrefix` pairs and `--no-index`, each also swapped as
+/// `git diff -R` writes them, and `diff.noprefix`.
+const GIT_PREFIXES: [(&str, &str); 13] = [
     ("a/", "b/"),
     ("i/", "w/"),
     ("c/", "w/"),
     ("c/", "i/"),
     ("o/", "w/"),
     ("1/", "2/"),
+    ("b/", "a/"),
+    ("w/", "i/"),
+    ("w/", "c/"),
+    ("i/", "c/"),
+    ("w/", "o/"),
+    ("2/", "1/"),
     ("", ""),
 ];
 
@@ -237,8 +244,12 @@ pub(crate) fn parse(patch: &str, options: DiffParseOptions) -> Result<Vec<DiffFi
                     && new.as_deref().is_none_or(|path| path.starts_with("b/"));
                 if conventional { ("a/", "b/") } else { ("", "") }
             });
-            file.old_path = old.map(|path| strip_prefix(path, old_prefix));
-            file.new_path = new.map(|path| strip_prefix(path, new_prefix));
+            // `rename from` and the like already gave the exact paths. Under
+            // `diff.noprefix` a directory can look like a prefix here.
+            if !(file.renamed || file.copied) {
+                file.old_path = old.map(|path| strip_prefix(path, old_prefix));
+                file.new_path = new.map(|path| strip_prefix(path, new_prefix));
+            }
             file.headers = true;
             ix += 1;
             continue;
@@ -616,6 +627,9 @@ fn git_paths(value: &str) -> Option<(String, String, (&'static str, &'static str
                 })?;
             (old.to_owned(), new.to_owned(), prefixes)
         };
+    if old.is_empty() || new.is_empty() {
+        return None;
+    }
     Some((
         strip_prefix(old, prefixes.0),
         strip_prefix(new, prefixes.1),

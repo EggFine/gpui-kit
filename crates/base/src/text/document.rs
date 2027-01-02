@@ -29,6 +29,8 @@ pub(crate) struct ParsedDocument {
 
 #[derive(Default, Clone, Copy)]
 pub(crate) struct NodeRenderOptions {
+    /// Tells this block apart from every other in the document; see
+    /// [`Self::child_ix`].
     pub(crate) ix: usize,
     pub(crate) in_list: bool,
     pub(crate) todo: bool,
@@ -83,9 +85,53 @@ impl NodeRenderOptions {
         self.is_last = is_last;
         self
     }
+
+    /// The `ix` of the block's child at `index`, made from both so that in
+    /// practice no other block shares it. Every nested block asks for it on
+    /// every frame, so this is a cheap mix and not a strong hash.
+    pub(crate) fn child_ix(&self, index: usize) -> usize {
+        const SEED: u64 = 0x517c_c1b7_2722_0a95;
+        let mix = |hash: u64, value: usize| (hash.rotate_left(5) ^ value as u64).wrapping_mul(SEED);
+        mix(mix(SEED, self.ix), index) as usize
+    }
+}
+
+/// Takes the rows `blocks` are shown in off `left`, stopping at zero. A list
+/// and a table count as their items and rows, however few blocks they are, and
+/// a container with nothing in it as one.
+fn count_rows(blocks: &[BlockNode], left: &mut usize) {
+    for block in blocks {
+        if *left == 0 {
+            return;
+        }
+        match block {
+            BlockNode::List { children, .. }
+            | BlockNode::ListItem { children, .. }
+            | BlockNode::Root { children, .. }
+            | BlockNode::Blockquote { children, .. }
+            | BlockNode::Surface { children, .. }
+                if !children.is_empty() =>
+            {
+                count_rows(children, left)
+            }
+            BlockNode::Table(table) => *left = left.saturating_sub(table.children.len().max(1)),
+            _ => *left -= 1,
+        }
+    }
 }
 
 impl ParsedDocument {
+    /// Whether the document has at least `rows` blocks, list items and table
+    /// rows. Looks at no more of them than it takes to tell.
+    pub(crate) fn has_rows(&self, rows: usize) -> bool {
+        if self.blocks.len() >= rows {
+            return true;
+        }
+        let mut left = rows;
+        count_rows(&self.blocks, &mut left);
+        left == 0
+    }
+
     /// Whether text appended to this document has to be parsed together
     /// with all of it rather than from its last block: its footnotes are
     /// paired with their references and numbered across the whole source.
@@ -347,6 +393,29 @@ mod tests {
         (0..document.blocks.len())
             .map(|ix| flow_position(&document.blocks, ix))
             .collect()
+    }
+
+    #[test]
+    fn list_items_and_table_rows_count_as_rows() {
+        let has_32 = |source: &str| {
+            markdown::parse(source, &mut NodeContext::default())
+                .unwrap()
+                .has_rows(32)
+        };
+        let table = "| a |\n| - |\n".to_owned();
+        for row in [
+            "text\n\n",
+            "- item\n",
+            "1. a\n   - b\n",
+            "> - item\n",
+            "- \n",
+        ] {
+            assert!(has_32(&row.repeat(32)), "{row:?}");
+            assert!(!has_32(&row.repeat(8)), "{row:?}");
+        }
+        // The header is a row too.
+        assert!(has_32(&(table.clone() + &"| b |\n".repeat(31))));
+        assert!(!has_32(&(table + &"| b |\n".repeat(30))));
     }
 
     #[test]

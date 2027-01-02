@@ -64,7 +64,7 @@ impl<'a> Iterator for RopeLines<'a> {
 
     #[inline]
     fn nth(&mut self, n: usize) -> Option<Self::Item> {
-        self.row = self.row.saturating_add(n);
+        self.row = self.row.saturating_add(n).min(self.end_row);
         self.next()
     }
 
@@ -294,8 +294,11 @@ impl RopeExt for Rope {
     }
 
     fn slice_lines(&self, rows_range: Range<usize>) -> RopeSlice<'_> {
+        if rows_range.is_empty() {
+            return self.slice(0..0);
+        }
         let start = self.line_start_offset(rows_range.start);
-        let end = self.line_end_offset(rows_range.end.saturating_sub(1));
+        let end = self.line_end_offset(rows_range.end - 1);
         self.slice(start..end)
     }
 
@@ -368,23 +371,18 @@ impl RopeExt for Rope {
             return None;
         }
 
-        let mut left = String::new();
         let offset = self.clip_offset(offset, Bias::Left);
-        for c in self.chars_at(offset).reversed() {
-            if is_word_char(c) {
-                left.insert(0, c);
-            } else {
-                break;
-            }
-        }
-        let start = offset.saturating_sub(left.len());
-
-        let right = self
+        // Only byte lengths are needed. Prepending to a string copies the
+        // entire prefix on every step through a long identifier.
+        let start = self
+            .chars_at(offset)
+            .reversed()
+            .take_while(|c| is_word_char(*c))
+            .fold(offset, |start, c| start - c.len_utf8());
+        let end = self
             .chars_at(offset)
             .take_while(|c| is_word_char(*c))
-            .collect::<String>();
-
-        let end = offset + right.len();
+            .fold(offset, |end, c| end + c.len_utf8());
 
         if start == end { None } else { Some(start..end) }
     }
@@ -439,12 +437,12 @@ impl RopeExt for Rope {
     }
 
     fn char_index_to_offset(&self, char_offset: usize) -> usize {
-        self.chars().take(char_offset).map(|c| c.len_utf8()).sum()
+        self.char_to_byte_idx(char_offset.min(self.len_chars()))
     }
 
     fn offset_to_char_index(&self, offset: usize) -> usize {
         let offset = self.clip_offset(offset, Bias::Right);
-        self.slice(..offset).chars().count()
+        self.byte_to_char_idx(offset)
     }
 }
 
@@ -770,6 +768,16 @@ mod tests {
     }
 
     #[test]
+    fn empty_row_ranges_return_empty_slices() {
+        let rope = Rope::from("one\r\ntwo\n三");
+        for row in 0..=rope.lines_len() {
+            assert_eq!(rope.slice_lines(row..row).len(), 0);
+        }
+        assert_eq!(rope.slice_lines(0..2).to_string(), "one\r\ntwo");
+        assert_eq!(rope.slice_lines(2..10).to_string(), "三");
+    }
+
+    #[test]
     fn test_lines() {
         let rope = Rope::from("Hello\nWorld\r\nThis is a test 中文\nRope\r");
         let lines: Vec<_> = rope.iter_lines().map(|r| r.to_string()).collect();
@@ -799,6 +807,19 @@ mod tests {
             .map(|r| r.to_string())
             .collect();
         assert_eq!(lines, vec!["World\r", "This is a test 中文"]);
+    }
+
+    #[test]
+    fn skipping_past_the_last_line_leaves_an_exact_empty_iterator() {
+        let rope = Rope::from("one\ntwo\nthree");
+        let mut lines = rope.iter_lines();
+        assert_eq!(lines.nth(1).unwrap().to_string(), "two");
+        assert_eq!(lines.len(), 1);
+        assert!(lines.nth(2).is_none());
+        assert_eq!(lines.size_hint(), (0, Some(0)));
+        assert!(lines.nth(usize::MAX).is_none());
+        assert_eq!(lines.len(), 0);
+        assert!(lines.next().is_none());
     }
 
     #[test]
@@ -903,6 +924,17 @@ mod tests {
         assert_eq!(rope.word_at(44), "Rope");
         assert_eq!(rope.word_range(44), Some(42..46));
         assert_eq!(rope.word_at(45), "Rope");
+    }
+
+    #[test]
+    fn word_range_spans_chunks_and_clips_inside_a_character() {
+        let word = "café_中".repeat(2048);
+        let rope = Rope::from(format!("({word})"));
+        let expected = 1..1 + word.len();
+        for offset in [1, word.len() / 2, word.len(), expected.end] {
+            assert_eq!(rope.word_range(offset), Some(expected.clone()));
+        }
+        assert_eq!(rope.word_range(0), None);
     }
 
     #[test]
@@ -1130,6 +1162,17 @@ mod tests {
                 "next_word_end mismatch at offset {offset}"
             );
         }
+    }
+
+    #[test]
+    fn character_offsets_clamp_and_round_up_across_chunks() {
+        let prefix = "é中".repeat(2048);
+        let rope = Rope::from(format!("{prefix}🎉!"));
+        let index = prefix.chars().count();
+        assert_eq!(rope.char_index_to_offset(index), prefix.len());
+        assert_eq!(rope.offset_to_char_index(prefix.len() + 1), index + 1);
+        assert_eq!(rope.char_index_to_offset(usize::MAX), rope.len());
+        assert_eq!(rope.offset_to_char_index(usize::MAX), index + 2);
     }
 
     #[test]

@@ -10,12 +10,15 @@ use crate::{
     TextSelectionEvent, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun,
     TextSelectionSnapshot,
 };
-use gpui::{App, Bounds, EntityId, Hitbox, Pixels, Point, WeakEntity, Window};
+use gpui::{
+    App, Bounds, EntityId, Hitbox, Pixels, Point, TextAlign, TextLayout, WeakEntity, Window, point,
+};
 
 use super::{
     TextViewState,
     hit_test::PaintedMarker,
     inline::{InlineSelectionProjection, InlineState, state_key},
+    inline_flow::InlineFlowLayout,
     inline_object::InlineObjectSelectionProjection,
     node::{BlockNode, CustomBlockSelectionProjection},
 };
@@ -108,6 +111,11 @@ pub(super) struct TextViewSelectionAdapter {
 pub(super) struct PaintedText {
     text_bounds: Vec<Bounds<Pixels>>,
     text_runs: Vec<TextSelectionRun>,
+    /// The first and the last text of the view, each only if it was not
+    /// painted. Those between are not kept: GPUI copies a layout that is held
+    /// on to when it lays the text out again.
+    first_offscreen: Option<OffscreenLayout>,
+    last_offscreen: Option<OffscreenLayout>,
     /// Each with the table cell it painted in, if any.
     pub(super) copy_projections: Vec<(CopyProjection, Option<Bounds<Pixels>>)>,
     /// The ends of the selection in the window and the table cell it started
@@ -200,6 +208,31 @@ pub(super) enum CopyProjection {
     CustomBlock(CustomBlockSelectionProjection),
 }
 
+/// How text that was not painted is laid out.
+#[derive(Clone)]
+pub(super) enum OffscreenLayout {
+    Text(TextLayout),
+    /// A flow, how its lines are aligned, and where it is.
+    Flow(Rc<InlineFlowLayout>, TextAlign, Bounds<Pixels>),
+}
+
+impl OffscreenLayout {
+    /// Where the text starts and ends, in the middle of its first and its
+    /// last row.
+    fn ends(&self) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        match self {
+            Self::Text(layout) => {
+                let half_row = point(Pixels::ZERO, layout.line_height() / 2.);
+                Some((
+                    layout.position_for_index(0)? + half_row,
+                    layout.position_for_index(layout.len())? + half_row,
+                ))
+            }
+            Self::Flow(layout, align, bounds) => layout.text_ends(*align, *bounds),
+        }
+    }
+}
+
 impl CopyProjection {
     /// The address of the selection this projects to, while that lives.
     fn key(&self) -> Option<usize> {
@@ -225,14 +258,22 @@ impl CopyProjection {
         }
     }
 
-    fn project(&self, start: Point<Pixels>, end: Point<Pixels>) {
+    /// With `select_all` the endpoints lie in the first and the last text, and
+    /// text that was not painted is selected also beside them, such as the
+    /// other cells of their rows.
+    fn project(&self, start: Point<Pixels>, end: Point<Pixels>, select_all: bool) {
         match self {
             Self::Text(projection) => projection.project(start, end),
             Self::OffscreenText { source, bounds } => {
                 // Only a flow completely between the two endpoints can be
                 // selected without knowing the shaped glyph positions.
-                if start.y.min(end.y) <= bounds.top()
-                    && start.y.max(end.y) >= bounds.bottom()
+                let (top, bottom) = (start.y.min(end.y), start.y.max(end.y));
+                let selected = if select_all {
+                    bounds.bottom() >= top && bounds.top() <= bottom
+                } else {
+                    bounds.top() >= top && bounds.bottom() <= bottom
+                };
+                if selected
                     && let Some(source) = source.upgrade()
                     && let Ok(mut state) = source.lock()
                 {
@@ -260,6 +301,7 @@ fn project_all(
     projections: &[(CopyProjection, Option<Bounds<Pixels>>)],
     (start, end): (Point<Pixels>, Point<Pixels>),
     anchor_cell: Option<Bounds<Pixels>>,
+    select_all: bool,
 ) {
     for (projection, _) in projections {
         projection.reset();
@@ -271,7 +313,7 @@ fn project_all(
             start,
             end,
         ) {
-            Some((start, end)) => projection.project(start, end),
+            Some((start, end)) => projection.project(start, end, select_all),
             None => projection.deselect(),
         }
     }
@@ -352,6 +394,20 @@ impl TextViewSelectionAdapter {
                 let state = view.read(cx);
                 // Use the same block bounds and projection refresh for selection reports and copy.
                 state.selection_adapter.selected_text(state, cx)
+            },
+            cx,
+        );
+
+        let frame_for_ends = frame.clone();
+        selection.offscreen_ends_with(
+            move || {
+                let frame = frame_for_ends.borrow();
+                let first = frame.first_offscreen.as_ref();
+                let last = frame.last_offscreen.as_ref();
+                (
+                    first.and_then(|layout| Some(layout.ends()?.0)),
+                    last.and_then(|layout| Some(layout.ends()?.1)),
+                )
             },
             cx,
         );
@@ -456,7 +512,8 @@ impl TextViewSelectionAdapter {
                 block.ends = ends;
                 if let Some(ends) = ends {
                     let anchor_cell = self.selection.table_cell_selection(cx);
-                    project_all(&block.projections, ends, anchor_cell);
+                    let select_all = self.selection.is_touch_select_all(cx);
+                    project_all(&block.projections, ends, anchor_cell, select_all);
                 }
             }
         }
@@ -539,6 +596,8 @@ impl TextViewSelectionAdapter {
         frame.selection.take();
         frame.text_bounds.clear();
         frame.text_runs.clear();
+        frame.first_offscreen = None;
+        frame.last_offscreen = None;
         frame.copy_projections.clear();
         frame.selection_edges = None;
         frame.hit_test = hit_test;
@@ -582,7 +641,19 @@ impl TextViewSelectionAdapter {
     }
 
     pub(super) fn register_text_run(&self, run: TextSelectionRun) {
-        self.frame.borrow_mut().text_runs.push(run);
+        let mut frame = self.frame.borrow_mut();
+        frame.last_offscreen = None;
+        frame.text_runs.push(run);
+    }
+
+    /// Records text in its place among the runs, as laid out but not painted.
+    /// A flow is recorded again after the links in it, which are painted.
+    pub(super) fn register_offscreen_layout(&self, layout: OffscreenLayout) {
+        let mut frame = self.frame.borrow_mut();
+        if frame.text_runs.is_empty() && frame.first_offscreen.is_none() {
+            frame.first_offscreen = Some(layout.clone());
+        }
+        frame.last_offscreen = Some(layout);
     }
 
     pub(super) fn register_inline(&self, bounds: Vec<Bounds<Pixels>>) {
@@ -722,13 +793,14 @@ impl TextViewSelectionAdapter {
             if let Some(points) = state.selection_points(cx) {
                 // Only represented source states are refreshed.
                 // Offscreen AST selections retain their logical ends.
+                let select_all = self.selection.is_touch_select_all(cx);
                 let frame = self.frame.borrow();
                 for block in &frame.scrolled_out {
                     if let Some(ends) = self.ends_in(block, cx) {
-                        project_all(&block.projections, ends, anchor_cell);
+                        project_all(&block.projections, ends, anchor_cell, select_all);
                     }
                 }
-                project_all(&frame.copy_projections, points, anchor_cell);
+                project_all(&frame.copy_projections, points, anchor_cell, select_all);
             }
         }
         let last = state.parsed_content.document.blocks.len().saturating_sub(1);
@@ -823,6 +895,15 @@ impl TextViewSelectionAdapter {
             .layout();
         layout.position_for_index(index).unwrap()
             + gpui::point(gpui::px(1.), layout.line_height() / 2.)
+    }
+
+    /// Where each run of text that `matches` starts, in paint order.
+    #[cfg(test)]
+    pub(super) fn run_starts(&self, matches: impl Fn(&str) -> bool) -> Vec<Point<Pixels>> {
+        let frame = self.frame.borrow();
+        let runs = frame.text_runs.iter().filter(|run| matches(run.text()));
+        runs.filter_map(|run| run.layout().position_for_index(0))
+            .collect()
     }
 
     #[cfg(test)]

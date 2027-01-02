@@ -111,6 +111,21 @@ fn quoted_git_paths_and_context_prefixes() {
 }
 
 #[test]
+fn git_headers_require_two_nonempty_paths() {
+    for header in [r#""a/f""#, r#""" "b/f""#, r#""a/f" """#, "a/f "] {
+        let patch = format!("diff --git {header}\nold mode 100644\nnew mode 100755\n");
+        let error = DiffFile::parse(&patch).err().expect("invalid Git header");
+        assert_eq!(error.line(), 1);
+        assert_eq!(error.message().as_str(), "invalid Git file header");
+    }
+    let patch = "diff --git \"a/file name\" \"b/file name\"\nold mode 100644\nnew mode 100755\n";
+    assert_eq!(
+        DiffFile::parse(patch).unwrap()[0].path().as_str(),
+        "file name"
+    );
+}
+
+#[test]
 fn format_patch_signature_ends_the_message() {
     let patch = "From 1a2b Mon Sep 17 00:00:00 2001\nSubject: [PATCH 1/2] Change\n\n---\n a.rs | 2 +-\n 1 file changed\n\ndiff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n-- \n2.47.0\n\nFrom 3c4d Mon Sep 17 00:00:00 2001\nSubject: [PATCH 2/2] Again\n\n---\n b.rs | 2 +-\n\ndiff --git a/b.rs b/b.rs\n--- a/b.rs\n+++ b/b.rs\n@@ -1 +1 @@\n-before\n+after\n--\n2.47.0\n";
     let files = DiffFile::parse(patch).unwrap();
@@ -158,6 +173,53 @@ fn git_prefix_configurations_resolve_paths() {
         DiffFile::parse("diff --git src/run.sh src/run.sh\nold mode 100644\nnew mode 100755\n")
             .unwrap();
     assert_eq!(files[0].path().as_str(), "src/run.sh");
+}
+
+#[test]
+fn reversed_git_diffs_swap_the_prefixes() {
+    for (old, new) in [
+        ("b/", "a/"),
+        ("w/", "i/"),
+        ("w/", "c/"),
+        ("i/", "c/"),
+        ("w/", "o/"),
+        ("2/", "1/"),
+    ] {
+        for path in ["src/a.rs", "dir with space/a.rs"] {
+            let files = DiffFile::parse(&format!(
+                "diff --git {old}{path} {new}{path}\nindex 1..2 100644\n--- {old}{path}\n+++ {new}{path}\n@@ -1 +1 @@\n-new\n+old\n\
+                 diff --git {old}{path} {new}{path}\nold mode 100755\nnew mode 100644\n"
+            ))
+            .unwrap();
+            assert_eq!(files.len(), 2);
+            for file in files {
+                assert_eq!(file.original_path().unwrap().as_str(), path, "{old} {new}");
+                assert_eq!(file.modified_path().unwrap().as_str(), path, "{old} {new}");
+            }
+        }
+    }
+}
+
+#[test]
+fn renames_keep_directories_named_like_prefixes() {
+    for (old_prefix, new_prefix, old, new) in [
+        ("", "", "b/x.rs", "a/y.rs"),
+        ("", "", "b/x.rs", "a/x.rs"),
+        ("", "", "2/x.rs", "1/y.rs"),
+        ("", "", "w/m/x.rs", "c/y.rs"),
+        ("", "", "a/x.rs", "b/y.rs"),
+        ("a/", "b/", "b/x.rs", "a/y.rs"),
+        ("b/", "a/", "b/x.rs", "a/y.rs"),
+    ] {
+        for record in ["rename", "copy"] {
+            let files = DiffFile::parse(&format!(
+                "diff --git {old_prefix}{old} {new_prefix}{new}\nsimilarity index 90%\n{record} from {old}\n{record} to {new}\n--- {old_prefix}{old}\n+++ {new_prefix}{new}\n@@ -1 +1 @@\n-old\n+new\n"
+            ))
+            .unwrap();
+            assert_eq!(files[0].original_path().unwrap().as_str(), old);
+            assert_eq!(files[0].modified_path().unwrap().as_str(), new);
+        }
+    }
 }
 
 #[test]

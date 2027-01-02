@@ -1213,6 +1213,9 @@ impl Element for TextView {
                 line_spans.clear();
             }
         }
+        let view = state.read(cx);
+        view.clip.set(window.content_mask().bounds);
+        view.has_skippable_rows.set(None);
         // Descendants read the view through the state stack during prepaint
         // (in addition to the paint-time push below): `Inline`s report their
         // line spans when `max_lines` is set, and table cells look for the
@@ -3757,6 +3760,47 @@ mod tests {
             assert_eq!(moved.y, line.y, "actions: {actions}");
             // The actions hold their corner while the code moves.
             assert_eq!(cx.debug_bounds("code-action"), action);
+        }
+    }
+
+    /// HTML blocks have no source positions to tell them apart, and each keeps
+    /// its own scroll position all the same.
+    #[gpui::test]
+    fn horizontal_wheel_scrolls_only_the_html_code_block_under_it(cx: &mut TestAppContext) {
+        let pre = format!("<pre>{}</pre>", "x".repeat(200));
+        for source in [
+            format!("{pre}\n\n{pre}"),
+            format!("<div>Text{pre}</div>\n\n<div>Text{pre}</div>"),
+            format!("<div>{pre}{pre}</div>"),
+            format!("<blockquote>{pre}{pre}</blockquote>"),
+            format!("<ul><li>{pre}</li><li>{pre}</li></ul><ul><li>{pre}</li></ul>"),
+        ] {
+            cx.update(crate::init);
+            let (root, cx) = cx.add_window_view(|_, cx| SidewaysCodeRoot {
+                text_view: cx.new(|cx| TextViewState::markdown(&source, cx)),
+                actions: false,
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let code_lines = |cx: &mut VisualTestContext| -> Vec<gpui::Point<Pixels>> {
+                root.read_with(cx, |root, cx| {
+                    let adapter = &root.text_view.read(cx).selection_adapter;
+                    adapter.run_starts(|text| text.starts_with('x'))
+                })
+            };
+
+            let before = code_lines(cx);
+            assert!(before.len() > 1, "{source:.30}");
+            cx.simulate_event(gpui::ScrollEvent {
+                position: before[0] + point(px(20.), px(0.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(-40.), px(0.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let after = code_lines(cx);
+            assert_eq!(after[0].x, before[0].x - px(40.), "{source:.30}");
+            assert_eq!(after[1..], before[1..], "{source:.30}");
         }
     }
 
