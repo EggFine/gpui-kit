@@ -401,29 +401,38 @@ impl TableRows {
         let mut columns = starts.clone();
         columns.sort_unstable();
         columns.dedup();
+        let index_of = |column: usize| columns.partition_point(|start| *start < column);
         let mut empty_cells = self.rows.len() * MAX_EMPTY_CELLS_PER_ROW;
-        let mut fill_up_to = |row: &mut TableRow, column: usize| {
-            let index = columns.partition_point(|start| *start < column);
-            let missing = index.saturating_sub(row.children.len()).min(empty_cells);
+        let mut starts = starts.as_slice();
+        let mut ends = ends.into_iter();
+        let mut rows = self.rows;
+        rows.retain_mut(|row| {
+            let len = row.children.len();
+            let end = index_of(ends.next().unwrap_or_default());
+            let (row_starts, next_starts) = starts.split_at(len);
+            starts = next_starts;
+            // Most rows miss nothing and stay as they are.
+            let mut missing = end.saturating_sub(len).min(empty_cells);
+            if len == 0 || missing == 0 {
+                return len > 0;
+            }
+
             empty_cells -= missing;
-            let len = row.children.len() + missing;
-            row.children.resize_with(len, Default::default);
-        };
-        let mut starts = starts.into_iter();
-        self.rows
-            .into_iter()
-            .zip(ends)
-            .filter(|(cells, _)| !cells.children.is_empty())
-            .map(|(cells, end)| {
-                let mut row = TableRow::default();
-                for (cell, column) in cells.children.into_iter().zip(&mut starts) {
-                    fill_up_to(&mut row, column);
-                    row.children.push(cell);
-                }
-                fill_up_to(&mut row, end);
-                row
-            })
-            .collect()
+            let filled = Vec::with_capacity(len + missing);
+            let cells = std::mem::replace(&mut row.children, filled);
+            let mut fill_up_to = |cells: &mut Vec<_>, index: usize| {
+                let count = index.saturating_sub(cells.len()).min(missing);
+                missing -= count;
+                cells.extend(std::iter::repeat_with(node::TableCell::default).take(count));
+            };
+            for (cell, column) in cells.into_iter().zip(row_starts) {
+                fill_up_to(&mut row.children, index_of(*column));
+                row.children.push(cell);
+            }
+            fill_up_to(&mut row.children, end);
+            true
+        });
+        rows
     }
 }
 
