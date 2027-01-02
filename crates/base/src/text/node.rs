@@ -6832,14 +6832,14 @@ mod tests {
             (" commit", "` commit`"),
             ("commit ", "`commit `"),
             (" ", "` `"),
-            // A line break, as `<br>` in HTML code, is read as a space.
+            // A line break, as `<br>` in HTML code, is pasted as a space.
             ("\ncommit\n", "` \ncommit\n `"),
             (" a\n", "`  a\n `"),
         ] {
             let marks = vec![(0..code.len(), TextMark::default().code())];
             let copied = reconstruct_markdown(code, &marks, 0..code.len());
             assert_eq!(copied, markdown);
-            assert_eq!(pasted(&copied), code);
+            assert_eq!(pasted(&copied), code.replace('\n', " "));
         }
         // Nothing is taken off where there are only spaces and line breaks.
         assert_eq!(code_span(" \n "), "` \n `");
