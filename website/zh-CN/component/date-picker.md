@@ -216,8 +216,6 @@ div()
 ### 禁用周末
 
 ```rust
-use gpui_kit::component::calendar;
-
 let date_picker = cx.new(|cx| {
     DatePickerState::new(window, cx)
         .disabled_matcher(vec![0, 6])
@@ -235,7 +233,7 @@ let now = ZonedDateTime::now().date();
 
 let date_picker = cx.new(|cx| {
     DatePickerState::new(window, cx)
-        .disabled_matcher(calendar::Matcher::range(
+        .disabled_matcher(Matcher::range(
             Some(now),
             now.checked_add(7.days()).ok(),
         ))
@@ -247,9 +245,13 @@ DatePicker::new(&date_picker)
 ### 禁用日期间隔
 
 ```rust
+use jiff::{ToSpan as _, ZonedDateTime};
+
+let now = ZonedDateTime::now().date();
+
 let date_picker = cx.new(|cx| {
     DatePickerState::new(window, cx)
-        .disabled_matcher(calendar::Matcher::interval(
+        .disabled_matcher(Matcher::interval(
             Some(now),
             now.checked_add(5.days()).ok()
         ))
@@ -260,22 +262,28 @@ DatePicker::new(&date_picker)
 
 ### 自定义禁用规则
 
+禁用每个月的前五天。
+
 ```rust
 let date_picker = cx.new(|cx| {
     DatePickerState::new(window, cx)
-        .disabled_matcher(calendar::Matcher::custom(|date| {
-            date.day0() < 5
+        .disabled_matcher(Matcher::custom(|date| date.day() <= 5))
+});
+
+DatePicker::new(&date_picker)
+```
+
+禁用所有周一。
+
+```rust
+let date_picker = cx.new(|cx| {
+    DatePickerState::new(window, cx)
+        .disabled_matcher(Matcher::custom(|date| {
+            date.weekday() == jiff::civil::Weekday::Monday
         }))
 });
 
 DatePicker::new(&date_picker)
-
-let date_picker = cx.new(|cx| {
-    DatePickerState::new(window, cx)
-        .disabled_matcher(calendar::Matcher::custom(|date| {
-            date.weekday() == jiff::civil::Weekday::Monday
-        }))
-});
 ```
 
 ## 自定义年份范围
@@ -418,7 +426,7 @@ use jiff::civil::Weekday;
 
 let business_days_picker = cx.new(|cx| {
     DatePickerState::new(window, cx)
-        .disabled_matcher(calendar::Matcher::custom(|date| {
+        .disabled_matcher(Matcher::custom(|date| {
             matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday)
         }))
 });
@@ -488,7 +496,7 @@ DatePicker::new(&date_picker)
 let event_date = cx.new(|cx| {
     let mut picker = DatePickerState::new(window, cx)
         .date_format("%B %d, %Y")
-        .disabled_matcher(calendar::Matcher::custom(|date| {
+        .disabled_matcher(Matcher::custom(|date| {
             *date < ZonedDateTime::now().date()
         }));
     picker
