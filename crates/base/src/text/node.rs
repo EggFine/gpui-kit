@@ -1339,6 +1339,19 @@ fn fenced_code(lang: &str, code: &str) -> String {
     format!("{fence}{lang}\n{code}\n{fence}")
 }
 
+/// A blank line ends the Markdown paragraph even inside a title or image
+/// label. Keep single line breaks and leave the original attributes intact.
+fn fold_blank_lines(text: &str) -> Cow<'_, str> {
+    // Most labels and titles are a single line and need no regex.
+    if !text.contains(['\r', '\n']) {
+        return Cow::Borrowed(text);
+    }
+    static BLANK_LINES: OnceLock<regex::Regex> = OnceLock::new();
+    BLANK_LINES
+        .get_or_init(|| regex::Regex::new(r"[\r\n](?:[ \t]*[\r\n])+").unwrap())
+        .replace_all(text, "\n")
+}
+
 /// What a link or an image has between its parentheses. A space or an unpaired
 /// parenthesis would end the address early, and a backslash can escape what
 /// follows it, so such a `url` goes in angle brackets.
@@ -1375,7 +1388,9 @@ fn link_target(url: &str, title: Option<&SharedString>) -> String {
         target.push_str(url);
     }
     if let Some(title) = title {
-        let title = title.replace('\\', "\\\\").replace('"', "\\\"");
+        let title = fold_blank_lines(title)
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         target.push_str(&format!(" \"{title}\""));
     }
     target
@@ -1678,7 +1693,7 @@ fn emit_run(
 /// The Markdown source for an inline image, e.g. `![alt](url "title")`, inside
 /// its link when it has one.
 fn image_markdown(image: &ImageNode) -> String {
-    let alt = image.alt.clone().unwrap_or_default();
+    let alt = fold_blank_lines(image.alt.as_deref().unwrap_or_default());
     let markdown = format!(
         "![{}]({})",
         alt,
