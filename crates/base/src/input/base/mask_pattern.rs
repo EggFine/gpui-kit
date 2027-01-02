@@ -43,6 +43,12 @@ impl MaskToken {
         matches!(self, MaskToken::Sep(_))
     }
 
+    // Editing before a separator can leave it in the middle of an input
+    // slot. Validation and masking must skip the same characters.
+    fn skips_separator(&self, ch: char, tokens: &[Self]) -> bool {
+        !self.is_match(ch) && !self.is_sep() && tokens.contains(&Self::Sep(ch))
+    }
+
     /// Check if the token is a number.
     pub fn is_number(&self) -> bool {
         matches!(self, MaskToken::Digit)
@@ -174,21 +180,27 @@ impl MaskPattern {
             return true;
         }
 
-        let mut text_index = 0;
-        let mask_text_chars: Vec<char> = mask_text.chars().collect();
         match self {
             Self::Pattern { tokens, .. } => {
+                let mut chars = mask_text.chars().peekable();
                 for token in tokens {
-                    if text_index >= mask_text_chars.len() {
-                        break;
+                    while chars
+                        .peek()
+                        .is_some_and(|&ch| token.skips_separator(ch, tokens))
+                    {
+                        chars.next();
                     }
-
-                    let ch = mask_text_chars[text_index];
+                    let Some(&ch) = chars.peek() else {
+                        break;
+                    };
                     if token.is_match(ch) {
-                        text_index += 1;
+                        chars.next();
+                    } else if !token.is_sep() {
+                        // Only separators can be filled in by the mask.
+                        return false;
                     }
                 }
-                text_index == mask_text_chars.len()
+                chars.peek().is_none()
             }
             Self::Number { separator, .. } => {
                 if mask_text.is_empty() {
@@ -383,19 +395,8 @@ impl MaskPattern {
                 let chars_before = chars_before(&|_| true);
                 let mut masked_cursor = (chars_before == 0).then_some(0);
                 for (pos, token) in tokens.iter().enumerate() {
-                    // A separator already in the text is redundant where the
-                    // pattern has not reached its own separator yet, e.g. after
-                    // a character was inserted just before it. Skip it instead
-                    // of stopping the mask there and dropping the text after it.
                     while text_index < text_chars.len()
-                        && !token.is_match(text_chars[text_index])
-                        && matches!(
-                            token,
-                            MaskToken::Digit | MaskToken::Letter | MaskToken::LetterOrDigit
-                        )
-                        && tokens
-                            .iter()
-                            .any(|t| matches!(t, MaskToken::Sep(c) if *c == text_chars[text_index]))
+                        && token.skips_separator(text_chars[text_index], tokens)
                     {
                         text_index += 1;
                         if text_index == chars_before {
@@ -667,6 +668,25 @@ mod tests {
         let unmasked_text = mask.unmask(&masked_text);
         assert_eq!(unmasked_text, "123456A(111)");
         assert_eq!(mask.is_valid(&masked_text), true);
+    }
+
+    #[test]
+    fn validation_only_skips_separators() {
+        let mask = MaskPattern::new("AA-99");
+        assert!(!mask.is_valid("12"));
+        assert!(!mask.is_valid("A-12"));
+        assert!(mask.is_valid("A"));
+        assert!(mask.is_valid("AB12"));
+        assert!(mask.is_valid("AB-12"));
+
+        let phone = MaskPattern::new("+1 (999) 999-9999");
+        for (index, ch) in "+1 (123) 456-7890".char_indices() {
+            if ch.is_ascii_digit() {
+                let mut edited = String::from("+1 (123) 456-7890");
+                edited.remove(index);
+                assert!(phone.is_valid(&edited), "{edited}");
+            }
+        }
     }
 
     #[test]

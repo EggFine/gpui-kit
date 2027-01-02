@@ -10333,6 +10333,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn backspace_inside_a_filled_pattern(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        for (pattern, digits, caret, expected) in [
+            ("(999) 999-9999", "1234567890", 4, "(124) 567-890"),
+            ("99/99/9999", "12312026", 4, "12/12/026"),
+            ("99999-9999", "123456789", 3, "12456-789"),
+        ] {
+            let view = InputView::build(cx, move |state| state.mask_pattern(pattern));
+            let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+            let input = view.input;
+            cx.update(|window, cx| {
+                input.update(cx, |state, cx| {
+                    state.focus(window, cx);
+                    state.replace_text_in_range(None, digits, window, cx);
+                    state.set_selected_text_range(caret..caret, window, cx);
+                });
+                window.draw(cx).clear(cx);
+            });
+            cx.simulate_keystrokes("backspace");
+            assert_eq!(
+                input.read_with(&cx, |state, _| state.value()),
+                expected,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[gpui::test]
     fn test_mask_pattern_accepts_non_ascii_text(cx: &mut TestAppContext) {
         let input_view = InputView::build(cx, |state| state.mask_pattern("9999年99月"));
         let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
