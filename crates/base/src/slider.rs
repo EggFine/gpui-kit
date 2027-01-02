@@ -492,12 +492,15 @@ impl SliderState {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dragging = true;
         let bounds = self.bounds;
+        let total_size = bounds.size.along(axis);
+        if total_size <= px(0.) {
+            return;
+        }
+        self.dragging = true;
         let step = self.step;
 
         let inner_pos = self.offset_along(axis, position, cx);
-        let total_size = bounds.size.along(axis);
         let percentage = inner_pos.clamp(px(0.), total_size) / total_size;
 
         let percentage = if is_start {
@@ -1662,6 +1665,67 @@ mod tests {
         assert_eq!(
             state.read_with(cx, |state, _| state.value()),
             SliderValue::Single(8.)
+        );
+    }
+
+    #[gpui::test]
+    fn dragging_without_extent_leaves_value_and_events_unchanged(cx: &mut gpui::TestAppContext) {
+        let (holder, cx) = cx.add_window_view(|_, cx| {
+            Holder(cx.new(|_| SliderState::new().min(0.).max(100.).step(0.)))
+        });
+        let continuous = holder.read_with(cx, |holder, _| holder.0.clone());
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _sub = cx.update({
+            let events = events.clone();
+            let continuous = continuous.clone();
+            move |_, cx| {
+                cx.subscribe(&continuous, move |_, event, _| match event {
+                    SliderEvent::Change(value) => events.borrow_mut().push(("change", *value)),
+                    SliderEvent::Release(value) => events.borrow_mut().push(("release", *value)),
+                })
+            }
+        });
+
+        drag(&continuous, 20., false, cx);
+        continuous.update_in(cx, |state, window, cx| {
+            assert_eq!(state.value(), SliderValue::Single(0.));
+            state.handle_release(cx);
+            state.step_thumb(false, 1., window, cx);
+        });
+        assert_eq!(
+            continuous.read_with(cx, |state, _| state.value()),
+            SliderValue::Single(1.),
+            "continuous slider must stay finite and steppable after a zero-width drag"
+        );
+        assert_eq!(
+            events.borrow().as_slice(),
+            &[
+                ("change", SliderValue::Single(1.)),
+                ("release", SliderValue::Single(1.)),
+            ]
+        );
+
+        let (stepped_holder, cx) = cx.add_window_view(|_, cx| {
+            Holder(cx.new(|_| SliderState::new().min(0.).max(100.).step(1.)))
+        });
+        let stepped = stepped_holder.read_with(cx, |holder, _| holder.0.clone());
+        drag(&stepped, 20., false, cx);
+        assert_eq!(
+            stepped.read_with(cx, |state, _| state.value()),
+            SliderValue::Single(0.),
+            "stepped slider must not jump to max on zero-width drag"
+        );
+
+        stepped.update(cx, |state, _| {
+            state.set_bounds(Bounds::new(
+                gpui::point(px(0.), px(0.)),
+                gpui::size(px(-10.), px(10.)),
+            ));
+        });
+        drag(&stepped, 5., false, cx);
+        assert_eq!(
+            stepped.read_with(cx, |state, _| state.value()),
+            SliderValue::Single(0.)
         );
     }
 
